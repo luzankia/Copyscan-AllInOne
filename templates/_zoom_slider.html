@@ -1,0 +1,108 @@
+{#
+  Shared gallery controls: zoom slider + "Fit" toggle.
+  Used by main.html and editor.html. (trash.html may include it too, but its
+  cards carry no --ar, so the Fit toggle has no visible effect there.)
+
+  Usage: include right after <body>, so the saved zoom / fit state is applied
+  before the gallery is parsed (no flash of the default size):
+      {% include '_zoom_slider.html' %}
+
+  Requires `thumb_size` (e.g. "220px") in the template context.
+  Each card may carry an inline `--ar` custom property (image width / height).
+  In Fit mode it is used to shrink a card down to the width of its image.
+#}
+{% set base_px = (thumb_size | string | replace('px', '') | trim | int) or 220 %}
+<style>
+    /* Card width / image height cap are driven by these two variables.
+       --card-w : card width (set by the zoom slider)
+       --max-ratio : max image height, as a multiple of --card-w */
+    :root { --card-w: {{ base_px }}px; --max-ratio: 1.8; }
+    .card { width: var(--card-w); }
+    .card img { max-height: calc(var(--card-w) * var(--max-ratio)); }
+    .gallery { padding-bottom: 70px; } /* keeps the last row clear of the slider */
+
+    /* Fit mode: the card never gets wider than its image once that image has
+       been capped in height. Only tall images (ratio below 1 / --max-ratio,
+       ~0.55) are affected; regular manga pages keep --card-w untouched.
+       min-width keeps the corner icons (edit / credit tag) from overlapping. */
+    .fit-mode .card {
+        width: min(var(--card-w), calc(var(--card-w) * var(--max-ratio) * var(--ar, 0.7)));
+        min-width: 90px;
+    }
+
+    .zoom-slider { position: fixed; right: 20px; bottom: 16px; z-index: 1100; display: flex; align-items: center; gap: 10px; background: #1a1a1a; border: 1px solid #333; border-radius: 8px; padding: 8px 12px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
+    .zoom-slider input[type=range] { width: 160px; cursor: pointer; }
+    .fit-toggle { background: #4b5563; color: #fff; border: none; border-radius: 5px; padding: 6px 10px; font-size: 12px; font-weight: bold; cursor: pointer; transition: 0.2s; }
+    .fit-toggle:hover { opacity: 0.85; }
+    .fit-toggle.active { background: #10b981; }
+
+    /* On portrait / mobile layouts the cards are sized by the 50% rules
+       (!important) of each page, so these controls would do nothing there. */
+    @media (max-width: 640px) { .zoom-slider { display: none; } }
+</style>
+
+<div class="zoom-slider">
+    <button type="button" class="fit-toggle" id="gallery-fit" aria-pressed="false" title="Fit: shrink each card to the width of its image (helps with tall webtoon strips)">⇔ Fit</button>
+    <span aria-hidden="true">🔍</span>
+    <input type="range" id="gallery-zoom" min="{{ (base_px * 0.5) | int }}" max="{{ base_px * 2 }}" step="5" value="{{ base_px }}" title="Double-click to reset">
+</div>
+
+<script>
+    (function () {
+        const ZOOM_KEY = 'copyscan_gallery_zoom';
+        const FIT_KEY = 'copyscan_gallery_fit';
+        const BASE_PX = {{ base_px }};
+
+        const root = document.documentElement;
+        const range = document.getElementById('gallery-zoom');
+        const fitBtn = document.getElementById('gallery-fit');
+        const min = parseInt(range.min, 10);
+        const max = parseInt(range.max, 10);
+
+        function readStored(key) {
+            try { return localStorage.getItem(key); } catch (e) { return null; }
+        }
+
+        function writeStored(key, value) {
+            try { localStorage.setItem(key, value); } catch (e) { /* storage unavailable */ }
+        }
+
+        function applyZoom(px) {
+            root.style.setProperty('--card-w', px + 'px');
+        }
+
+        function applyFit(on) {
+            root.classList.toggle('fit-mode', on);
+            fitBtn.classList.toggle('active', on);
+            fitBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        }
+
+        // Restore the saved state. An out-of-range zoom (e.g. thumb_size was
+        // changed in config.yaml since) falls back to the default size.
+        let zoom = parseInt(readStored(ZOOM_KEY), 10);
+        if (!(zoom >= min && zoom <= max)) zoom = BASE_PX;
+        range.value = zoom;
+        applyZoom(zoom);
+
+        let fit = readStored(FIT_KEY) === '1';
+        applyFit(fit);
+
+        range.addEventListener('input', () => {
+            const px = parseInt(range.value, 10);
+            applyZoom(px);
+            writeStored(ZOOM_KEY, px);
+        });
+
+        range.addEventListener('dblclick', () => {
+            range.value = BASE_PX;
+            applyZoom(BASE_PX);
+            writeStored(ZOOM_KEY, BASE_PX);
+        });
+
+        fitBtn.addEventListener('click', () => {
+            fit = !fit;
+            applyFit(fit);
+            writeStored(FIT_KEY, fit ? '1' : '0');
+        });
+    })();
+</script>
