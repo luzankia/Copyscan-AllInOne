@@ -51,6 +51,23 @@ def handle_step_error(errors, step_name, allow_rescan=False) -> str:
         if choice == "1": return "next"
         if choice == "2": return "quit"
 
+def _dir_stats(directory):
+    """Returns (file_count, total_bytes) of every file under directory."""
+    count, total = 0, 0
+    for file in directory.rglob('*'):
+        if file.is_file():
+            count += 1
+            total += file.stat().st_size
+    return count, total
+
+
+def _archive_stats(archive_path):
+    """Returns (file_count, total_uncompressed_bytes) of a zip archive,
+    directory entries excluded."""
+    with zipfile.ZipFile(archive_path, 'r') as zf:
+        entries = [i for i in zf.infolist() if not i.is_dir()]
+    return len(entries), sum(i.file_size for i in entries)
+
 def step_1_integrity(config):
     """Step 1: checks image integrity via ImageMagick, one worker thread per chapter folder."""
     root_dir = Path(config['root_dir'])
@@ -375,48 +392,107 @@ def step_6_renumber_leaf(config):
     return handle_step_error(errors, "Step 6 (Renumber Leaf Files)")
 
 def step_7_compress(config):
-    """Step 7: compresses each Leaf folder into a .cbz archive, in parallel."""
+    """Step 7: compresses each Leaf folder into a .cbz archive, in parallel.
+
+    7-Zip exit code 1 (non-fatal warning, typically a file briefly locked by
+    an antivirus/indexer) is retried, and only tolerated when the archive is
+    proven complete (same file count and total size as the source folder).
+    The source folder is never removed unless that check passes.
+    """
     root_dir = Path(config['root_dir'])
     local_mode = config.get('local_mode', False)
     errors = []
-    
+
     leafs = list(get_leaf_dirs(root_dir, local_mode))
     use_zipfile_fallback = config.get('use_zipfile_fallback', False)
     executable = "7za" if shutil.which("7za") else "7z"
 
+    max_attempts = 3
+    retry_delay = 2  # seconds, lets a transient file lock go away
+
     def compress_with_zipfile(leaf, archive_path):
-        """Fallback compressor using Python's built-in zipfile module (no 7-Zip required)."""
+        """Fallback compressor using Python's built-in zipfile module."""
         with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             for file in leaf.rglob('*'):
                 if file.is_file():
                     zf.write(file, arcname=file.relative_to(leaf))
 
-        # Integrity test: testzip() returns the name of the first bad file, or None if all is well.
         with zipfile.ZipFile(archive_path, 'r') as zf:
             bad_file = zf.testzip()
             if bad_file is not None:
                 raise RuntimeError(f"Corrupted entry in archive: {bad_file}")
 
-    def compress_with_7z(leaf, archive_path):
-        """Preferred compressor: 7-Zip via subprocess."""
-        # Force 7z to 2 threads so one archive doesn't hog all CPU cores.
-        cmd_add = [executable, "a", "-tzip", "-r", "-mmt=2", str(archive_path), str(leaf) + os.sep]
-        res_add = subprocess.run(cmd_add, capture_output=True, stdin=subprocess.DEVNULL)
-        if res_add.returncode != 0:
-            logging.error(f"7z compress stderr: {res_add.stderr.decode(errors='replace')}")
-            raise RuntimeError(f"Compression failed: {leaf}")
+    def run_7z(cmd):
+        """Runs 7-Zip, returns (returncode, combined decoded output)."""
+        res = subprocess.run(
+            cmd, capture_output=True, stdin=subprocess.DEVNULL
+        )
+        output = (
+            res.stdout.decode(errors='replace')
+            + res.stderr.decode(errors='replace')
+        ).strip()
+        return res.returncode, output
 
-        cmd_test = [executable, "t", str(archive_path)]
-        res_test = subprocess.run(cmd_test, capture_output=True, stdin=subprocess.DEVNULL)
-        if res_test.returncode != 0:
-            logging.error(f"7z test stderr: {res_test.stderr.decode(errors='replace')}")
-            raise RuntimeError(f"Test failed for archive: {archive_path}")
+    def compress_with_7z(leaf, archive_path):
+        """Preferred compressor: 7-Zip, with retries and a completeness
+        check so that a warning (exit code 1) never hides a missing file."""
+        expected = _dir_stats(leaf)
+        reason = "unknown"
+
+        for attempt in range(1, max_attempts + 1):
+            # Discard any partial archive left by the previous attempt.
+            if archive_path.exists():
+                archive_path.unlink()
+
+            # Force 7z to 2 threads so one archive doesn't hog every core.
+            cmd_add = [
+                executable, "a", "-tzip", "-r", "-mmt=2",
+                str(archive_path), str(leaf) + os.sep
+            ]
+            code, output = run_7z(cmd_add)
+
+            if code in (0, 1):
+                if code == 1:
+                    logging.warning(
+                        f"7z warning (exit 1) on {leaf}, attempt "
+                        f"{attempt}/{max_attempts}: {output}"
+                    )
+
+                code_test, output_test = run_7z(
+                    [executable, "t", str(archive_path)]
+                )
+                if code_test != 0:
+                    reason = f"archive test failed: {output_test}"
+                else:
+                    actual = _archive_stats(archive_path)
+                    if actual == expected:
+                        return
+                    reason = (
+                        f"archive incomplete: expected {expected} "
+                        f"(files, bytes), got {actual}"
+                    )
+            else:
+                reason = f"7z exit code {code}: {output}"
+
+            logging.warning(
+                f"Compression attempt {attempt}/{max_attempts} failed "
+                f"for {leaf}: {reason}"
+            )
+            if attempt < max_attempts:
+                time.sleep(retry_delay)
+
+        # Out of attempts: do not leave a doubtful archive lying around.
+        if archive_path.exists():
+            archive_path.unlink()
+        raise RuntimeError(
+            f"Compression failed after {max_attempts} attempts: {reason}"
+        )
 
     def compress_single_leaf(leaf):
         """Compresses one Leaf folder and removes it on success."""
         archive_path = leaf.parent / f"{leaf.name}.cbz"
         archive_path = resolve_conflict(archive_path, is_file=True)
-        
+
         try:
             if use_zipfile_fallback:
                 compress_with_zipfile(leaf, archive_path)
@@ -430,19 +506,24 @@ def step_7_compress(config):
         return None
 
     with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 7: Compressing Leaf folders (Parallel)...", total=len(leafs))
-        
+        task = progress.add_task(
+            "[cyan]Step 7: Compressing Leaf folders (Parallel)...",
+            total=len(leafs)
+        )
+
         # Limit concurrent threads to avoid overwhelming disk I/O.
         max_compress_threads = min(4, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_compress_threads) as executor:
-            futures = [executor.submit(compress_single_leaf, leaf) for leaf in leafs]
-            
+            futures = [
+                executor.submit(compress_single_leaf, leaf) for leaf in leafs
+            ]
+
             for future in futures:
                 result = future.result()
                 if result:
                     errors.append(result)
                 progress.advance(task)
-            
+
     return handle_step_error(errors, "Step 7 (Compression)")
 
 def step_8_csv_rename(config):

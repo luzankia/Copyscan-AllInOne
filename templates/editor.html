@@ -124,19 +124,19 @@
                 <div class="tb-divider"></div>
                 <button class="btn warn" id="btn-remember-credit" onclick="handleCreditClick(event)">{{ '🧠 Credit' if mobile_mini_mode else '🧠 Remember Credit' }}</button>
                 <div class="tb-divider"></div>
-                <button class="btn secondary" id="btn-auto-next" onclick="toggleAutoNext()" title="No Shift key on mobile: turn this on to make Delete / Remember Credit / Validate always jump to the next chapter afterward.">⏭ Auto-next: OFF</button>
+                <button class="btn secondary" id="btn-auto-next" onclick="toggleAutoNext()" title="No Shift key on mobile: turn this on to make Delete / Remember Credit / Validate always jump to the next chapter afterward. On desktop, holding Shift inverts the current state for one action.">⏭ Auto-next: OFF</button>
                 <div class="tb-divider"></div>
                 <div class="help-icon">?
-                    <div class="help-tooltip"><strong>{{ shortcuts.merge_pairs }}</strong> = Fuse (in the current H/V direction). Hold <strong>Shift</strong> while clicking <strong>Delete Selection</strong> or <strong>Remember Credit</strong> — or use <strong>Shift+{{ shortcuts.delete_selection }}</strong> / <strong>Shift+{{ shortcuts.remember_credit }}</strong>, or turn on <strong>Auto-next</strong> — to also jump to the next chapter afterward.</div>
+                    <div class="help-tooltip"><strong>{{ shortcuts.merge_pairs }}</strong> = Fuse (in the current H/V direction). Hold <strong>Shift</strong> while clicking <strong>Delete Selection</strong> or <strong>Remember Credit</strong> — or use <strong>Shift+{{ shortcuts.delete_selection }}</strong> / <strong>Shift+{{ shortcuts.remember_credit }}</strong> — to invert <strong>Auto-next</strong> for that one action: with it OFF you also jump to the next chapter, with it ON you stay on the current one.</div>
                 </div>
             {% else %}
                 <button class="btn secondary" id="btn-cancel-merges" onclick="cancelMerges()">Cancel Merges</button>
                 <button class="btn success" id="btn-validate-merges" onclick="handleValidateClick(event)">Validate Merges</button>
                 <div class="tb-divider"></div>
-                <button class="btn secondary" id="btn-auto-next" onclick="toggleAutoNext()" title="No Shift key on mobile: turn this on to make Validate always jump to the next chapter afterward.">⏭ Auto-next: OFF</button>
+                <button class="btn secondary" id="btn-auto-next" onclick="toggleAutoNext()" title="No Shift key on mobile: turn this on to make Validate always jump to the next chapter afterward. On desktop, holding Shift inverts the current state for one action.">⏭ Auto-next: OFF</button>
                 <div class="tb-divider"></div>
                 <div class="help-icon">?
-                    <div class="help-tooltip"><strong>{{ shortcuts.validate_merges }}</strong> = Validate Merges. Hold <strong>Shift</strong> while clicking (or use <strong>Shift+{{ shortcuts.validate_merges }}</strong>, or turn on <strong>Auto-next</strong>) to also jump to the next chapter afterward.</div>
+                    <div class="help-tooltip"><strong>{{ shortcuts.validate_merges }}</strong> = Validate Merges. Hold <strong>Shift</strong> while clicking (or use <strong>Shift+{{ shortcuts.validate_merges }}</strong>) to invert <strong>Auto-next</strong> for that one action: with it OFF you also jump to the next chapter, with it ON you stay on the current one.</div>
                 </div>
             {% endif %}
         </div>
@@ -212,6 +212,8 @@
         // "Auto-next" toggle: mobile has no Shift key, so this is the touch
         // equivalent of Shift+click, persisted across chapter navigations
         // (each Prev/Next is a full page load) via localStorage.
+        // On desktop, Shift inverts the current Auto-next state for a single
+        // action (see shouldGoNext below).
         const AUTO_NEXT_KEY = 'copyscan_auto_next';
         let autoNext = localStorage.getItem(AUTO_NEXT_KEY) === '1';
         let shiftHeld = false;
@@ -306,13 +308,22 @@
             window.location.href = NEXT_URL || '/';
         }
 
+        // Single source of truth for the "jump to next chapter afterward" rule.
+        // Shift inverts the current Auto-next state:
+        //   Auto-next OFF + Shift -> go next (one-shot)
+        //   Auto-next ON  + Shift -> stay    (one-shot opt-out)
+        // `a !== b` on two booleans is a XOR.
+        function shouldGoNext(shiftPressed) {
+            return autoNext !== Boolean(shiftPressed);
+        }
+
         // Delete Selection and Remember Credit are single buttons that behave
-        // differently while Shift is held (mouse click or keyboard shortcut),
-        // or when the Auto-next toggle is on (mobile) — see
-        // handleDeleteClick/handleCreditClick and the keydown handler below,
-        // plus updateShiftLabels()/refreshActionLabels() for the "& ⏭" label swap.
+        // differently depending on shouldGoNext() (Shift held, Auto-next on, or
+        // both cancelling each other) -- see handleDeleteClick/handleCreditClick
+        // and the keydown handler below, plus updateShiftLabels()/
+        // refreshActionLabels() for the "& ⏭" label swap.
         function handleDeleteClick(e) {
-            if (e.shiftKey || autoNext) {
+            if (shouldGoNext(e.shiftKey)) {
                 deleteSelectionAndNext();
             } else {
                 submitSelection('delete');
@@ -320,11 +331,11 @@
         }
 
         function handleCreditClick(e) {
-            markAsCredit(e.shiftKey || autoNext);
+            markAsCredit(shouldGoNext(e.shiftKey));
         }
 
         function handleValidateClick(e) {
-            submitValidation(e.shiftKey || autoNext);
+            submitValidation(shouldGoNext(e.shiftKey));
         }
 
         let selected = [];
@@ -555,9 +566,9 @@
         // Keyboard shortcuts. Bindings come from config.yaml's `keyboard_shortcuts`
         // section (see SHORTCUTS/KEY_TO_ACTION above) -- prev_chapter/next_chapter
         // work in both phases, delete_selection/remember_credit/merge_pairs are
-        // phase 1 only, validate_merges is phase 2 only. Shift (or Auto-next) on
-        // delete_selection/remember_credit/validate_merges jumps to the next
-        // chapter afterward.
+        // phase 1 only, validate_merges is phase 2 only. For
+        // delete_selection/remember_credit/validate_merges, shouldGoNext() decides
+        // whether to jump to the next chapter afterward (Shift inverts Auto-next).
         document.addEventListener('keydown', function (e) {
             if (e.ctrlKey || e.altKey || e.metaKey) return;
             const tag = document.activeElement ? document.activeElement.tagName : '';
@@ -578,7 +589,7 @@
                 case 'delete_selection':
                     if (PHASE === 1) {
                         e.preventDefault();
-                        if (e.shiftKey || autoNext) {
+                        if (shouldGoNext(e.shiftKey)) {
                             deleteSelectionAndNext();
                         } else {
                             submitSelection('delete');
@@ -588,7 +599,7 @@
                 case 'remember_credit':
                     if (PHASE === 1) {
                         e.preventDefault();
-                        markAsCredit(e.shiftKey || autoNext);
+                        markAsCredit(shouldGoNext(e.shiftKey));
                     }
                     break;
                 case 'merge_pairs':
@@ -600,16 +611,17 @@
                 case 'validate_merges':
                     if (PHASE === 2) {
                         e.preventDefault();
-                        submitValidation(e.shiftKey || autoNext);
+                        submitValidation(shouldGoNext(e.shiftKey));
                     }
                     break;
             }
         });
 
-        // Label swap: while Shift is held (or Auto-next is on), Delete Selection /
-        // Remember Credit (phase 1) and Validate Merges (phase 2) show a trailing
-        // "& ⏭" so it's clear the "and jump to next chapter" variant is armed —
-        // for keyboard shortcuts, Shift-click, and the Auto-next toggle alike.
+        // Label swap: whenever the "jump to next chapter afterward" variant is
+        // armed (Auto-next ON, or Shift held with Auto-next OFF), Delete
+        // Selection / Remember Credit (phase 1) and Validate Merges (phase 2)
+        // show a trailing "& ⏭". With Auto-next ON, holding Shift removes it,
+        // since Shift then cancels the jump for that one action.
         // Base label itself (full vs. mini) comes from isMiniActive(), so this
         // stays correct whichever mode is currently active.
         // getElementById returns null for buttons that don't exist in the
@@ -633,7 +645,7 @@
 
         function refreshActionLabels(held) {
             shiftHeld = held;
-            updateShiftLabels(held || autoNext);
+            updateShiftLabels(shouldGoNext(held));
         }
 
         document.addEventListener('keydown', function (e) {
