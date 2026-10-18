@@ -300,6 +300,23 @@ def resolve_preload_settings(config: dict):
 
     return chapters_ahead, workers
 
+def resolve_banner_dedup_threshold(config: dict) -> int:
+    """Resolves the optional `credit_banner_dedup_threshold` from config.yaml:
+    the maximum distance at which a newly learned banner counts as a duplicate
+    of a stored one. Capped at `credit_banner_threshold` (detection), since a
+    looser dedup than detection would make no sense."""
+    default = 4
+    value = config.get('credit_banner_dedup_threshold', default)
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        console.print(
+            f"[yellow]Warning: 'credit_banner_dedup_threshold' must be a non-negative "
+            f"integer in config.yaml; defaulting to {default}.[/yellow]"
+        )
+        value = default
+
+    return min(value, config['credit_banner_threshold'])
+
 def natural_sort_key(path: Path):
     """Splits a filename on digit runs for natural ordering
     (e.g. 'Ch.9' < 'Ch.20' < 'Ch.110')."""
@@ -389,8 +406,9 @@ def load_credit_banners(path: Path) -> dict:
         logging.error(f"Failed to load credit banners from {path}: {e}")
         return default
 
-def save_credit_banners(path: Path, banners: dict):
-    """Persists known embedded-banner hashes to a JSON file (deduplicated)."""
+def save_credit_banners(path: Path, banners: dict) -> bool:
+    """Persists known embedded-banner hashes to a JSON file (deduplicated).
+    Returns True on success, False if the write failed (error is logged)."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         cleaned = {
@@ -399,8 +417,10 @@ def save_credit_banners(path: Path, banners: dict):
         }
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(cleaned, f, indent=2)
+        return True
     except Exception as e:
         logging.error(f"Failed to save credit banners to {path}: {e}")
+        return False
 
 # (path, mtime_ns, size, position, min_pct, max_pct, step_pct)
 #   -> (heights_pct, bit_matrix) | None

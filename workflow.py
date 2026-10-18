@@ -21,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from utils import (
     console, get_leaf_dirs, get_parent2_dirs, merge_directories, resolve_conflict,
     find_free_port, resolve_keyboard_shortcuts, resolve_web_ui_host, get_local_ip,
-    resolve_web_ui_pin, purge_trash, resolve_preload_settings
+    resolve_web_ui_pin, purge_trash, resolve_preload_settings,
+    resolve_banner_dedup_threshold
 )
 from web_ui import start_web_ui
 
@@ -179,12 +180,14 @@ def step_2_web_ui(config):
     mobile_mini_mode = bool(config.get('mobile_mini_mode', False))
     web_pin = resolve_web_ui_pin(config)
     preload_chapters_ahead, preload_workers = resolve_preload_settings(config)
+    credit_banner_dedup_threshold = resolve_banner_dedup_threshold(config)
     server_thread, completion_event = start_web_ui(
         first_images, host, port, config['thumb_size'], exts, mask_popups,
         credit_hashes_path, credit_hash_threshold,
         credit_banners_path, credit_banner_threshold,
         shortcuts, trash_dir, mobile_mini_mode, web_pin,
-        preload_chapters_ahead, preload_workers
+        preload_chapters_ahead, preload_workers,
+        credit_banner_dedup_threshold=credit_banner_dedup_threshold
     )
     
     url = f"http://127.0.0.1:{port}"

@@ -60,7 +60,8 @@ def start_web_ui(images_list, host, port, thumb_size, supported_extensions, mask
                   credit_hashes_path=None, credit_hash_threshold=8,
                   credit_banners_path=None, credit_banner_threshold=10,
                   shortcuts=None, trash_dir=None, mobile_mini_mode=False, web_pin=None,
-                  preload_chapters_ahead=1, preload_workers=1):
+                  preload_chapters_ahead=1, preload_workers=1,
+                  credit_banner_dedup_threshold=4):
 
     """Starts the Flask server for manual sorting, merging, and image splitting."""
     app = Flask(__name__, template_folder=str(TEMPLATES_DIR))
@@ -570,7 +571,11 @@ def start_web_ui(images_list, host, port, thumb_size, supported_extensions, mask
         """Crops a marked top/bottom slice out of one image in place and
         remembers its hash for future auto-suggestion. The pre-crop original
         is backed up (copied, not moved) to the trash first so the crop can
-        be undone via /trash if it's placed wrong."""
+        be undone via /trash if it's placed wrong.
+
+        The hash is stored unless it lies within credit_banner_dedup_threshold
+        of an already-known one; the response reports whether it was learned,
+        whether the write succeeded, and which known hash caused a skip."""
         data = request.json
         b64 = data.get('b64')
         cut_percent = data.get('cut_percent')
@@ -598,13 +603,25 @@ def start_web_ui(images_list, host, port, thumb_size, supported_extensions, mask
             return jsonify({"status": "error", "message": "Failed to crop the image."})
 
         bucket = known_banners.setdefault(remove_side, [])
-        learned = not is_known_credit_hash(banner_hash, bucket, credit_banner_threshold)
+        matched_hash = find_known_credit_match(
+            banner_hash, bucket, min(credit_banner_dedup_threshold, credit_banner_threshold)
+        )
+        learned = matched_hash is None
+        saved = True
         if learned:
             bucket.append(banner_hash)
             if credit_banners_path:
-                save_credit_banners(credit_banners_path, known_banners)
+                saved = save_credit_banners(credit_banners_path, known_banners)
+            logging.info(f"Learned banner hash ({remove_side}): {banner_hash} (saved={saved})")
+        else:
+            logging.info(
+                f"Banner hash ({remove_side}) {banner_hash} not stored: "
+                f"duplicate of known hash {matched_hash}"
+            )
 
-        return jsonify({"status": "ok", "learned": learned})
+        return jsonify({
+            "status": "ok", "learned": learned, "saved": saved, "matched_hash": matched_hash
+        })
 
     @app.route('/api_do_split', methods=['POST'])
     def api_do_split():

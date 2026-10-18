@@ -10,6 +10,7 @@ credit_hashes_path: "C:\\Path\\To\\Your\\Project\\credit_hashes.json"
 credit_hash_threshold: 8  # Max perceptual-hash distance (0-64) to consider a page a known credit page
 credit_banners_path: "C:\\Path\\To\\Your\\Project\\credit_banners.json"
 credit_banner_threshold: 16  # Max perceptual-hash distance (0-64) for embedded top/bottom banner detection
+credit_banner_dedup_threshold: 4  # Optional (default 4). A newly learned banner is skipped only if it is within this distance of an already stored one. Lower = stores more variants. Capped at credit_banner_threshold.
 trash_dir: "C:\\Path\\To\\Your\\Project\\trash"  # Recycle bin for every deletion/cut/merge made in the Step 2 Web UI 
 
 # Supported extension in the workflow
