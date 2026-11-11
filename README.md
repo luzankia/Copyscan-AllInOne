@@ -104,7 +104,7 @@ python main.py
 
 ## Workflow Steps Overview
 
-1. **Integrity Check**: Strict validation of images using `magick identify -verbose`, run in parallel across files (one worker thread per chapter folder). Skipped entirely (no ImageMagick lookup) if `step_1` is disabled.
+1. **Integrity Check**: Strict validation of images using `magick identify -verbose`, run in parallel across files (one worker thread per chapter folder). Skipped entirely (no ImageMagick lookup) if `step_1` is disabled. If corrupted files are found, you choose: **continue**, **rescan only the affected folders**, **rescan everything**, or **quit**.
 2. **Manual Sort & Edit (Web UI)**: A local Flask server opens in your browser for:
    * **Main gallery** — every chapter is listed with its current first page (self-healing after edits, deletions, fusions or splits), in natural numeric order. Click anywhere on a chapter to open it in the Chapter Editor; validate once you're done reviewing to move on to the next workflow step. A **🗑 Trash** button on this page opens the trash browser (see [Trash & recovery](#trash--recovery) below).
    * **Chapter Editor, phase 1 (selection)** — for any chapter:

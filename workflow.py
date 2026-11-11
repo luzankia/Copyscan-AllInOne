@@ -26,31 +26,45 @@ from utils import (
 )
 from web_ui import start_web_ui
 
-def handle_step_error(errors, step_name, allow_rescan=False) -> str:
-    """Standardized error handler for all steps."""
-    if not errors:
-        console.print(f"[bold green]✓ {step_name} completed successfully.[/bold green]")
-        return "next"
-    
+def _report_step_errors(step_name, errors):
+    """Prints a step's error list on the console and mirrors it in the log."""
     console.print(f"[bold red]✗ Errors occurred during {step_name}:[/bold red]")
     for err in errors:
         logging.warning(f"[{step_name}] {err}")
-    
-    for err in errors:
         console.print(f"[red]  - {err}[/red]")
-        
-    choices = ["1", "2", "3"] if allow_rescan else ["1", "2"]
-    prompt_msg = "[1] Rescan, [2] Next step, [3] Quit" if allow_rescan else "[1] Next step, [2] Quit"
-    
-    choice = Prompt.ask(f"[bold yellow]Action required for {step_name}[/bold yellow]: {prompt_msg}", choices=choices)
-    
-    if allow_rescan:
-        if choice == "1": return "rescan"
-        if choice == "2": return "next"
-        if choice == "3": return "quit"
-    else:
-        if choice == "1": return "next"
-        if choice == "2": return "quit"
+
+
+def _ask_action(step_name, options):
+    """Displays a numbered menu and returns the action of the chosen entry.
+
+    options is an ordered list of (label, action) pairs; entries are numbered
+    from 1 in the order given, one per line. Shared by every step so that all
+    "Action required" prompts look and behave the same way.
+    """
+    console.print(f"[bold yellow]Action required for {step_name}:[/bold yellow]")
+    for number, (label, _) in enumerate(options, start=1):
+        console.print(f"  [{number}] {label}")
+
+    choices = [str(number) for number in range(1, len(options) + 1)]
+    choice = Prompt.ask("Your choice", choices=choices)
+    return options[int(choice) - 1][1]
+
+
+def handle_step_error(errors, step_name) -> str:
+    """Standardized error handler for steps 3 to 9.
+
+    Returns "next" when there is nothing to report, otherwise asks the user
+    whether to continue or quit.
+    """
+    if not errors:
+        console.print(f"[bold green]✓ {step_name} completed successfully.[/bold green]")
+        return "next"
+
+    _report_step_errors(step_name, errors)
+    return _ask_action(step_name, [
+        ("Next step", "next"),
+        ("Quit", "quit"),
+    ])
 
 def _dir_stats(directory):
     """Returns (file_count, total_bytes) of every file under directory."""
@@ -69,19 +83,51 @@ def _archive_stats(archive_path):
         entries = [i for i in zf.infolist() if not i.is_dir()]
     return len(entries), sum(i.file_size for i in entries)
 
+def _prompt_integrity_action(errors_by_leaf):
+    """Reports Step 1's results and asks what to do next.
+
+    errors_by_leaf maps each Leaf folder that contains corrupted files to its
+    list of error messages (folders without errors must not be in it).
+
+    Returns one of: "next", "rescan_corrupted", "rescan_all", "quit".
+    """
+    step_name = "Step 1 (Integrity Check)"
+    all_errors = [err for errors in errors_by_leaf.values() for err in errors]
+
+    if not all_errors:
+        console.print(f"[bold green]✓ {step_name} completed successfully.[/bold green]")
+        return "next"
+
+    _report_step_errors(step_name, all_errors)
+    return _ask_action(step_name, [
+        ("Next step", "next"),
+        (f"Rescan only the {len(errors_by_leaf)} folder(s) with corrupted files", "rescan_corrupted"),
+        ("Rescan everything", "rescan_all"),
+        ("Quit", "quit"),
+    ])
+
+
 def step_1_integrity(config):
-    """Step 1: checks image integrity via ImageMagick, one worker thread per chapter folder."""
+    """Step 1: checks image integrity via ImageMagick, one worker thread per chapter folder.
+
+    When corrupted files are found, the user can continue, rescan only the
+    folders that had errors, rescan everything, or quit.
+    """
     root_dir = Path(config['root_dir'])
     timeout = config['im_timeout']
     exts = set(config['supported_extensions'])
     local_mode = config.get('local_mode', False)
 
-    while True:
-        errors = []
+    # None = scan every Leaf folder; otherwise only the Leaf folders in this
+    # set are (re)checked (used by "rescan only corrupted folders").
+    scope = None
 
+    while True:
         # Group files per chapter so one thread handles a whole chapter sequentially.
         leaf_files = {}
         for leaf in get_leaf_dirs(root_dir, local_mode):
+            if scope is not None and leaf not in scope:
+                continue
             files = [
                 f for f in leaf.iterdir()
                 if f.is_file() and f.suffix.lower() in exts
@@ -91,7 +137,10 @@ def step_1_integrity(config):
 
         total_files = sum(len(files) for files in leaf_files.values())
         if total_files == 0:
-            console.print("[blue]Step 1: No image files found to check.[/blue]")
+            if scope is None:
+                console.print("[blue]Step 1: No image files found to check.[/blue]")
+            else:
+                console.print("[blue]Step 1: No image files left in the folders to rescan.[/blue]")
             return "next"
 
         def check_single_file(file_path):
@@ -112,6 +161,9 @@ def step_1_integrity(config):
                 return f"Error {file_path}: {e}"
             return None
 
+        # Leaf folder -> its error messages (only folders with at least one error).
+        errors_by_leaf = {}
+
         with Progress(console=console) as progress:
             task = progress.add_task(
                 "[cyan]Step 1: Checking image integrity (one thread per chapter)...",
@@ -131,13 +183,26 @@ def step_1_integrity(config):
                 return chapter_errors
 
             with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-                futures = [executor.submit(check_chapter, files) for files in leaf_files.values()]
-                for future in futures:
-                    errors.extend(future.result())
+                futures = {
+                    leaf: executor.submit(check_chapter, files)
+                    for leaf, files in leaf_files.items()
+                }
+                for leaf, future in futures.items():
+                    chapter_errors = future.result()
+                    if chapter_errors:
+                        errors_by_leaf[leaf] = chapter_errors
 
-        action = handle_step_error(errors, "Step 1 (Integrity Check)", allow_rescan=True)
-        if action != "rescan":
-            return action
+        action = _prompt_integrity_action(errors_by_leaf)
+
+        if action == "rescan_corrupted":
+            scope = set(errors_by_leaf)
+            continue
+        if action == "rescan_all":
+            scope = None
+            continue
+
+        # "next" or "quit": main.py's execute_workflow() handles both.
+        return action
 
 def step_2_web_ui(config):
     """Step 2: launches the Flask Web UI for manual review/editing, and blocks until validated."""

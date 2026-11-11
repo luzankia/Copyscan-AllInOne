@@ -28,12 +28,27 @@
         .btn.mode-v { background: #3b82f6; }
 
         .tb-divider { width: 2px; height: 32px; background: #444; margin: 0 4px; }
-        .zoom-label { min-width: 45px; text-align: center; }
 
-        .workspace { flex-grow: 1; overflow: auto; position: relative; display: flex; justify-content: center; align-items: flex-start; padding: 50px; background: #0a0a0a; }
+        /* Bottom padding keeps the last part of the image clear of the
+           floating zoom slider. */
+        .workspace { flex-grow: 1; overflow: auto; position: relative; display: flex; align-items: flex-start; padding: 50px 50px 90px 50px; background: #0a0a0a; }
 
-        .image-container { position: relative; box-shadow: 0 0 20px rgba(0,0,0,0.8); cursor: crosshair; transform-origin: top center; transition: width 0.2s; width: 100%; max-width: 800px; }
+        /* Zoom is driven by --zoom (1 = 100%), set by the slider. At 1 the
+           width is exactly the former default (100% of the workspace, capped
+           at 800px); above that it simply scales.
+           flex-shrink: 0 stops the flex layout from squeezing a zoomed image
+           back down to the workspace width; margin: 0 auto centers it while
+           it fits, and lets it overflow to the right (scrollable) instead of
+           clipping its left side when it doesn't. */
+        .image-container { position: relative; box-shadow: 0 0 20px rgba(0,0,0,0.8); cursor: crosshair; transform-origin: top center; transition: width 0.2s; width: calc(min(800px, 100%) * var(--zoom, 1)); flex-shrink: 0; margin: 0 auto; }
         .image-container img { width: 100%; display: block; user-select: none; pointer-events: none; }
+
+        /* Zoom slider: same look as the gallery one (_zoom_slider.html), plus
+           a live % label. Kept visible on mobile too, since it is the only
+           zoom control on this page. */
+        .zoom-slider { position: fixed; right: 20px; bottom: 16px; z-index: 1100; display: flex; align-items: center; gap: 10px; background: #1a1a1a; border: 1px solid #333; border-radius: 8px; padding: 8px 12px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5); }
+        .zoom-slider input[type=range] { width: 160px; cursor: pointer; }
+        .zoom-label { min-width: 45px; text-align: center; font-size: 13px; }
 
         /* Marker hit strips: 40px tall/wide (was 16px) so a fingertip can grab
            them reliably. The thin colored line stays centered for precision;
@@ -60,7 +75,10 @@
             .controls { justify-content: center; }
             .btn { flex: 1 1 110px; width: auto; height: 46px; font-size: 12px; }
             .tb-divider { display: none; }
-            .workspace { padding: 34px 16px 34px 30px; }
+            .workspace { padding: 34px 16px 80px 30px; }
+            .zoom-slider { right: 10px; bottom: 10px; padding: 6px 10px; gap: 8px; }
+            .zoom-slider input[type=range] { width: 110px; }
+            .zoom-label { min-width: 40px; font-size: 12px; }
         }
 
         .mini-mode .btn { width: auto; min-width: 40px; padding: 0 8px; font-size: 12px; }
@@ -77,9 +95,6 @@
         <div class="controls">
             {% if context == 'maintenance' %}
                 <button class="btn secondary" onclick="goBack()">← Cancel</button>
-                <button class="btn secondary" onclick="changeZoom(-20)">Zoom -</button>
-                <span class="zoom-label" id="zoom-level">100%</span>
-                <button class="btn secondary" onclick="changeZoom(20)">Zoom +</button>
                 <div class="tb-divider"></div>
                 <button class="btn primary" onclick="validateWholeImage()">✅ Validate as-is</button>
                 <button class="btn secondary" onclick="clearMarkers()">Clear Marker</button>
@@ -88,9 +103,6 @@
                 <button class="btn info" onclick="learnBanner('bottom')">🧠 Learn Bottom Banner</button>
             {% else %}
                 <button class="btn secondary" id="btn-back-chapter" onclick="goBack()">{{ '← Back' if mobile_mini_mode else '← Back to chapter' }}</button>
-                <button class="btn secondary" id="btn-zoom-out" onclick="changeZoom(-20)">{{ '-' if mobile_mini_mode else 'Zoom -' }}</button>
-                <span class="zoom-label" id="zoom-level">100%</span>
-                <button class="btn secondary" id="btn-zoom-in" onclick="changeZoom(20)">{{ '+' if mobile_mini_mode else 'Zoom +' }}</button>
                 <div class="tb-divider"></div>
                 <button id="btn-mode-toggle" class="btn mode-h" onclick="toggleMode()">H/V: Horizontal</button>
                 <button class="btn secondary" id="btn-clear-markers" onclick="clearMarkers()">{{ 'Clear' if mobile_mini_mode else 'Clear Markers' }}</button>
@@ -117,6 +129,12 @@
         </div>
     </div>
 
+    <div class="zoom-slider">
+        <span aria-hidden="true">🔍</span>
+        <input type="range" id="zoom-range" min="20" max="500" step="5" value="100" title="Double-click to reset">
+        <span class="zoom-label" id="zoom-level">100%</span>
+    </div>
+
     <script>
         const MASK_POPUPS = {{ 'true' if mask_popups else 'false' }};
         function confirmAction(msg) {
@@ -128,7 +146,7 @@
             alert(msg);
         }
 
-        let currentZoom = 100; // Reference percentage
+        const ZOOM_DEFAULT = 100; // percent
         const SPLIT_MODE_KEY = 'copyscan_split_mode';
         let mode = localStorage.getItem(SPLIT_MODE_KEY) === 'v' ? 'v' : 'h'; // 'h' or 'v'
         let cutsH = []; // Store percentages for responsive cutting
@@ -149,8 +167,6 @@
         // this map and keep their fixed labels regardless of mini mode.
         const MINI_LABELS = {
             'btn-back-chapter': { full: '← Back to chapter', mini: '← Back' },
-            'btn-zoom-out': { full: 'Zoom -', mini: '-' },
-            'btn-zoom-in': { full: 'Zoom +', mini: '+' },
             'btn-clear-markers': { full: 'Clear Markers', mini: 'Clear' },
             'btn-remove-above': { full: '🧠 Remove Above', mini: '🧠 Above' },
             'btn-remove-below': { full: '🧠 Remove Below', mini: '🧠 Below' },
@@ -178,6 +194,23 @@
         if (context === 'maintenance') {
             mode = 'h'; // Only a horizontal boundary makes sense for banner learning.
         }
+
+        // ---------- Zoom slider ----------
+        // The slider only sets --zoom on the image container; the actual
+        // width is computed in CSS (see .image-container).
+        const zoomRange = document.getElementById('zoom-range');
+        const zoomLabel = document.getElementById('zoom-level');
+
+        function setZoom(percent) {
+            document.getElementById('img-container').style.setProperty('--zoom', percent / 100);
+            zoomLabel.textContent = percent + '%';
+        }
+
+        zoomRange.addEventListener('input', () => setZoom(parseInt(zoomRange.value, 10)));
+        zoomRange.addEventListener('dblclick', () => {
+            zoomRange.value = ZOOM_DEFAULT;
+            setZoom(ZOOM_DEFAULT);
+        });
 
         // Auto-suggested cut position from known-banner detection (may be absent).
         const suggestPct = {{ suggest_pct if suggest_pct is not none else 'null' }};
@@ -429,15 +462,6 @@
                 return;
             }
             window.location.href = returnTo ? ('/edit/' + returnTo) : '/';
-        }
-
-        function changeZoom(delta) {
-            currentZoom = Math.max(20, Math.min(500, currentZoom + delta));
-            document.getElementById('zoom-level').innerText = currentZoom + '%';
-
-            const container = document.getElementById('img-container');
-            container.style.maxWidth = 'none'; // Uncap size for heavy zoom-ins
-            container.style.width = (800 * (currentZoom / 100)) + 'px';
         }
 
         function setMode(newMode) {
