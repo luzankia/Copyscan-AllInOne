@@ -31,6 +31,11 @@ web_port: 5002  # Shared by the main Web UI and the standalone hash_maintenance.
 web_ui_network_access: false
 web_ui_pin: "1234"  # PIN asked once per session from clients connecting via a non-127.0.0.1 address.
                     # Mandatory when web_ui_network_access is true; ignored otherwise.
+# Folders the dashboard's folder browser (the 📁 buttons) may show, and inside which
+# a run must stay (root_dir and dest_dir are checked too). Optional.
+# Without it, every drive can be browsed and any folder used: only reasonable on a
+# network you trust. Absolute paths; subfolders are allowed automatically.
+# web_ui_browse_roots: ["D:\\Downloads", "E:\\Library"]
 mobile_mini_mode: false
 thumb_size: "220px"
 
@@ -40,6 +45,7 @@ preload_workers: 1  # Background thread pool size dedicated to preloading.
 
 # Workflow Steps Activation
 steps_active:
+  step_0: false  # Extract .cbz archives found in root_dir (local mode only, skipped otherwise)
   step_1: true  # Integrity Check (ImageMagick)
   step_2: true  # Manual Sort via Web Interface
   step_3: true  # Cleanup via Regex (Files)
@@ -49,6 +55,14 @@ steps_active:
   step_7: true  # Compress Leaf Folders to CBZ (7-Zip)
   step_8: true  # Rename/Suffix Parent2 via CSV
   step_9: true  # Move to destination & Final Cleanup
+
+# Local mode profile (--local on the command line, or the "Local mode" checkbox
+# of a graphical front-end). Optional.
+# When defined, it REPLACES steps_active in local mode: only the steps listed
+# here run, every other one is disabled (5.1 included unless listed).
+# When absent, --local keeps using steps_active as-is.
+# Write the numbers as quoted strings: an unquoted 5.1 would be read as a number.
+local_steps: ["0", "2", "5", "6", "7"]
 
 # Security Configurations
 mask_security_popups: false

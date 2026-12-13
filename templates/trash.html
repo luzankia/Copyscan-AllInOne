@@ -6,7 +6,7 @@
     <title>🗑 Trash</title>
     <style>
         body { font-family: 'Segoe UI', Arial, sans-serif; background: #121212; color: #fff; margin: 0; padding: 20px; }
-        .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; position: sticky; top: 0; background: #1a1a1a; padding: 15px; z-index: 1000; border-bottom: 2px solid #333; border-radius: 8px; }
+        .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; position: sticky; top: var(--nav-h, 0px); background: #1a1a1a; padding: 15px; z-index: 1000; border-bottom: 2px solid #333; border-radius: 8px; }
         .header h2 { margin: 0; }
         .header p { margin: 5px 0 0 0; color: #aaa; font-size: 13px; }
         .toolbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; row-gap: 10px; justify-content: flex-end; }
@@ -52,6 +52,16 @@
     </style>
 </head>
 <body>
+    {# dashboard-nav: navigation bar when the page runs inside the dashboard (see dashboard.py) #}
+    {% if review_nav_items %}
+        {% set nav_items = review_nav_items %}
+        {% set active = 'review' %}
+        {% set can_quit = review_can_quit %}
+        {% set pill_text = 'Step 2 · Review' %}
+        {% set pill_class = 'ask' %}
+        {% set nav_bleed = true %}
+        {% include '_nav.html' %}
+    {% endif %}
     {% include '_zoom_slider.html' %}
     <div class="header">
         <div>

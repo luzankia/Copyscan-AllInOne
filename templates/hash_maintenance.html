@@ -6,7 +6,7 @@
     <title>Credit Hash Maintenance</title>
     <style>
         body { font-family: 'Segoe UI', Arial, sans-serif; background: #121212; color: #fff; margin: 0; padding: 20px; }
-        .header { position: sticky; top: 0; background: #1a1a1a; padding: 15px 20px; z-index: 100; border-bottom: 2px solid #333; border-radius: 8px; margin-bottom: 20px; }
+        .header { position: sticky; top: var(--nav-h, 0px); background: #1a1a1a; padding: 15px 20px; z-index: 100; border-bottom: 2px solid #333; border-radius: 8px; margin-bottom: 20px; }
         .header h1 { margin: 0 0 5px 0; font-size: 20px; }
         .header p { margin: 0; color: #aaa; font-size: 13px; }
 
@@ -28,7 +28,7 @@
         .btn.secondary { background: #3a3a3a; }
         .btn.secondary:hover { background: #4a4a4a; }
 
-        .actions-row { display: flex; gap: 10px; margin: 12px 0; flex-wrap: wrap; align-items: center; }
+        .actions-row { display: flex; gap: 10px; margin: 12px 0; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
         .empty-msg { color: #777; font-style: italic; padding: 10px 0; }
         .status-msg { font-size: 13px; margin-left: 8px; }
 
@@ -47,6 +47,11 @@
     </style>
 </head>
 <body>
+    {# dashboard-hash-nav: navigation bar when the page is served by the dashboard (see hash_dashboard.py) #}
+    {% if nav_items %}
+        {% set nav_bleed = true %}
+        {% include '_nav.html' %}
+    {% endif %}
     <div class="header">
         <h1>🗂️ Credit Hash Maintenance</h1>
         <p>Standalone tool — independent from the main workflow. Review, prune, or seed the known credit-page / credit-banner hash databases.</p>

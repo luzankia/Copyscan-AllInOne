@@ -6,7 +6,9 @@
     <title>Manual Image Sorting</title>
     <style>
         body { font-family: 'Segoe UI', Arial, sans-serif; background: #121212; color: #fff; margin: 0; padding: 20px; }
-        .header { display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; background: #1a1a1a; padding: 15px; z-index: 1000; border-bottom: 2px solid #333; border-radius: 8px; }
+        /* --nav-h only exists when the dashboard navigation bar is included
+           (see below): the sticky header then sits right under it. */
+        .header { display: flex; justify-content: space-between; align-items: center; position: sticky; top: var(--nav-h, 0px); background: #1a1a1a; padding: 15px; z-index: 1000; border-bottom: 2px solid #333; border-radius: 8px; }
         .gallery { display: flex; flex-wrap: wrap; gap: 20px; justify-content: center; margin-top: 20px; }
 
         /* Card width (--card-w) and image max-height come from the shared
@@ -54,6 +56,18 @@
     </style>
 </head>
 <body>
+    {# Inside the dashboard (the Step 2 server is then proxied by it) the
+       review_* globals are set: show its navigation bar. In the classic
+       standalone Step 2 server they are undefined and nothing changes. #}
+    {% if review_nav_items %}
+        {% set nav_items = review_nav_items %}
+        {% set active = 'review' %}
+        {% set can_quit = review_can_quit %}
+        {% set pill_text = 'Step 2 · Review' %}
+        {% set pill_class = 'ask' %}
+        {% set nav_bleed = true %}
+        {% include '_nav.html' %}
+    {% endif %}
     {% include '_zoom_slider.html' %}
 
     <div class="header">
@@ -88,6 +102,9 @@
 
     <script>
         const MASK_POPUPS = {{ 'true' if mask_popups else 'false' }};
+        // Set when the page runs inside the dashboard: where to go once the
+        // review is validated (the Run page shows the rest of the workflow).
+        const AFTER_VALIDATE_URL = {{ (review_after_url | tojson) if review_after_url else 'null' }};
         function confirmAction(msg) {
             if (MASK_POPUPS) return true;
             return confirm(msg);
@@ -96,6 +113,9 @@
             if (MASK_POPUPS) { console.log(msg); return; }
             alert(msg);
         }
+
+        // Single place that navigates, so a test can intercept it.
+        function goTo(url) { window.location.href = url; }
 
         function openEditor(event, b64) {
             event.stopPropagation();
@@ -110,6 +130,10 @@
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({to_delete: []})
             }).then(res => res.json()).then(data => {
+                if (AFTER_VALIDATE_URL) {
+                    goTo(AFTER_VALIDATE_URL);
+                    return;
+                }
                 document.body.innerHTML = "<div style='text-align:center; margin-top:100px;'><h1>Changes saved!</h1><p>The workflow is resuming in the console...</p></div>";
             });
         }

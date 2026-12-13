@@ -154,6 +154,9 @@
         const returnTo = '{{ return_to }}';
         const context = '{{ context }}'; // 'workflow' or 'maintenance'
         const refToken = '{{ token }}'; // only set in maintenance context
+        // Where the maintenance mode goes once done or cancelled: the dashboard's
+        // Hashes tab, or "/" for the standalone hash_maintenance.py tool.
+        const MAINTENANCE_HOME = {{ (maintenance_home or '/') | tojson }};
         const SHORTCUTS = {{ shortcuts|tojson }};
 
         const MINI_MODE_FORCED = {{ 'true' if mobile_mini_mode else 'false' }};
@@ -426,7 +429,7 @@
                 })
             }).then(res => res.json()).then(data => {
                 if (data.status === 'ok') {
-                    window.location.href = '/';
+                    window.location.href = MAINTENANCE_HOME;
                 } else {
                     alertMsg("Error: " + data.message);
                 }
@@ -441,7 +444,7 @@
                 body: JSON.stringify({ token: refToken })
             }).then(res => res.json()).then(data => {
                 if (data.status === 'ok') {
-                    window.location.href = '/';
+                    window.location.href = MAINTENANCE_HOME;
                 } else {
                     alertMsg("Error: " + data.message);
                 }
@@ -455,9 +458,9 @@
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify({ token: refToken })
-                    }).finally(() => { window.location.href = '/'; });
+                    }).finally(() => { window.location.href = MAINTENANCE_HOME; });
                 } else {
-                    window.location.href = '/';
+                    window.location.href = MAINTENANCE_HOME;
                 }
                 return;
             }

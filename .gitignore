@@ -237,3 +237,12 @@ credit_banners.json
 
 # Copyscan-AllInOne: recycle bin for Step 2 deletions/cuts/merges
 trash/
+
+# Test files for Copyscan-AllInOne (not used in production)
+tests/
+
+# Copyscan-AllInOne: Cartographie
+PROJECT_FILES.md
+
+# Copyscan-AllInOne: Logs
+workflow.log

@@ -27,7 +27,6 @@ import ipaddress
 from datetime import datetime
 from pathlib import Path
 from rich.console import Console
-from rich.prompt import Prompt
 from PIL import Image
 import imagehash
 import numpy as np
@@ -193,50 +192,6 @@ def setup_environment(log_path, log_enabled=True):
         encoding='utf-8'
     )
     logging.info("Workflow started.")
-
-def check_prerequisites(config):
-    """Checks for ImageMagick (if Step 1 is active) and 7-Zip, prompting
-    the user to skip/fallback or abort when either is missing."""
-    steps_active = config.get('steps_active', {})
-    step_1_active = steps_active.get('step_1', True)
-
-    # ImageMagick is only required when Step 1 (Integrity Check) is active.
-    if step_1_active and not shutil.which('magick'):
-        console.print("[bold red]ImageMagick (magick) is required for Step 1 (Integrity Check) but was not found.[/bold red]")
-        choice = Prompt.ask(
-            "[bold yellow]Action required[/bold yellow]: [1] Skip Step 1 and continue, [2] Abort",
-            choices=["1", "2"]
-        )
-        if choice == "1":
-            steps_active['step_1'] = False
-            config['steps_active'] = steps_active
-            console.print("[yellow]Step 1 will be skipped for this run.[/yellow]")
-        else:
-            console.print("[bold red]Critical Error: Missing Prerequisites[/bold red]")
-            console.print("[red]- ImageMagick v7+ (magick)[/red]")
-            console.print("\n[yellow]Please install ImageMagick and ensure it is added to your system PATH.[/yellow]")
-            input("\nPress Enter to exit...")
-            sys.exit(1)
-
-    # 7-Zip stays the preferred compressor; zipfile is only a fallback.
-    if shutil.which('7z') or shutil.which('7za'):
-        config['use_zipfile_fallback'] = False
-    else:
-        console.print("[bold red]7-Zip (7z/7za) was not found.[/bold red]")
-        console.print("[yellow]7-Zip remains the preferred compressor, but Python's built-in zipfile module can be used as a fallback for Step 6.[/yellow]")
-        choice = Prompt.ask(
-            "[bold yellow]Action required[/bold yellow]: [1] Use the zipfile fallback, [2] Abort",
-            choices=["1", "2"]
-        )
-        if choice == "1":
-            config['use_zipfile_fallback'] = True
-            console.print("[yellow]Step 6 will use Python's zipfile module instead of 7-Zip.[/yellow]")
-        else:
-            console.print("[bold red]Critical Error: Missing Prerequisites[/bold red]")
-            console.print("[red]- 7-Zip (7z)[/red]")
-            console.print("\n[yellow]Please install 7-Zip and ensure it is added to your system PATH.[/yellow]")
-            input("\nPress Enter to exit...")
-            sys.exit(1)
 
 # Web UI keyboard shortcuts (Chapter Editor and Split Studio). Each value is
 # a single JavaScript KeyboardEvent.key, matched case-insensitively. Shift on

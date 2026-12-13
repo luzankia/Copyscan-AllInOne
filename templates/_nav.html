@@ -1,0 +1,80 @@
+{#
+  Shared top navigation of the dashboard pages (same include pattern as
+  _zoom_slider.html).
+
+  Usage: include right after <body>:
+      {% include '_nav.html' %}
+
+  Context: nav_items (list of {id, label, icon, href, badge?, disabled?,
+  dynamic?, title?}), active (id of the current page), can_quit, mask_popups.
+  Optional: pill_text / pill_class, for a page that has no script of its own
+  to update #pill (the Run page does it from the run state);
+  nav_compact: brand + pill only (no tabs, no quit button), for pages with a
+  dense toolbar of their own such as the chapter editor;
+  nav_bleed: for pages whose <body> has a 20px padding (12px on small
+  screens): the bar is stretched to the full width instead of sitting inside it.
+  A `dynamic` item is a link that is disabled unless `enabled` is set (class
+  "off"); the Run page enables it by itself from its script (Review while
+  Step 2 is open).
+  Pages should offset their own sticky headers with var(--nav-h).
+#}
+<style>
+    :root { --nav-h: 48px; }
+    .nav { position: sticky; top: 0; z-index: 1100; display: flex; align-items: center; gap: 6px; height: var(--nav-h); padding: 0 12px; background: #1a1a1a; border-bottom: 2px solid #333; box-sizing: border-box; }
+    .nav.bleed { margin: -20px -20px 16px -20px; }
+    .nav .brand { font-weight: 700; margin-right: 10px; }
+    .nav .tabs { display: flex; gap: 2px; }
+    .nav .tab { display: inline-block; color: #aaa; padding: 8px 12px; border-radius: 6px; font-size: 13px; font-weight: 700; text-decoration: none; }
+    .nav a.tab:hover { color: #fff; background: #242424; }
+    .nav .tab.on { background: #2a2a2a; color: #fff; box-shadow: inset 0 -2px #3b82f6; }
+    .nav .tab.off { opacity: 0.35; cursor: not-allowed; }
+    .nav a.tab.off { pointer-events: none; }
+    .nav .grow { flex: 1; }
+    .pill { padding: 4px 10px; border-radius: 12px; background: #2a2a2a; color: #ccc; font-size: 12px; white-space: nowrap; }
+    .pill.run { background: #0c4a6e; color: #7dd3fc; }
+    .pill.ask { background: #78350f; color: #fbbf24; }
+    .pill.ok { background: #064e3b; color: #6ee7b7; }
+    .pill.err { background: #7f1d1d; color: #fca5a5; }
+    .nav .quit { background: #ef4444; color: #fff; border: none; border-radius: 5px; cursor: pointer; font-size: 15px; font-weight: bold; padding: 6px 11px; transition: 0.2s; }
+    .nav .quit:hover { opacity: 0.85; }
+    @media (max-width: 640px) {
+        .nav .brand, .nav .lbl { display: none; }
+        .nav .tab { padding: 8px 9px; }
+        .nav.bleed { margin: -12px -12px 12px -12px; }
+    }
+</style>
+
+<nav class="nav{{ ' bleed' if nav_bleed else '' }}{{ ' compact' if nav_compact else '' }}">
+    <span class="brand">Copyscan</span>
+    {% if not nav_compact %}
+    <div class="tabs">
+        {% for item in nav_items %}
+            {% if item.disabled %}
+                <span class="tab off" title="{{ item.title or 'Not available right now' }}">{{ item.icon }} <span class="lbl">{{ item.label }}</span></span>
+            {% elif item.dynamic %}
+                <a class="tab{{ '' if item.enabled else ' off' }}" id="tab-{{ item.id }}" href="{{ item.href }}" title="{{ item.title or '' }}">{{ item.icon }} <span class="lbl">{{ item.label }}</span></a>
+            {% else %}
+                <a class="tab {{ 'on' if item.id == active else '' }}" href="{{ item.href }}">{{ item.icon }} <span class="lbl">{{ item.label }}</span>{% if item.badge is defined %} ({{ item.badge }}){% endif %}</a>
+            {% endif %}
+        {% endfor %}
+    </div>
+    {% endif %}
+    <span class="grow"></span>
+    <span class="pill {{ pill_class or '' }}" id="pill">{{ pill_text or '…' }}</span>
+    {% if can_quit and not nav_compact %}<button class="quit" id="nav-quit" title="Stop the server" onclick="navQuit()">⏻</button>{% endif %}
+</nav>
+
+<script>
+    // Stops the server (cancelling a run in progress). Pages poll the
+    // server in a loop: they check window.copyscanStopped to end it.
+    function navQuit() {
+        const mask = {{ 'true' if mask_popups else 'false' }};
+        if (!mask && !confirm('Stop the Copyscan server? A run in progress will be cancelled.')) return;
+        window.copyscanStopped = true;
+        const farewell = () => {
+            document.body.innerHTML = "<p style='text-align:center; margin-top:100px; font-size:18px;'>Server stopped. You can close this tab.</p>";
+        };
+        fetch('/api/quit', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' })
+            .then(farewell, farewell);
+    }
+</script>

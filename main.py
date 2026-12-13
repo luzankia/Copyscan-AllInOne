@@ -3,20 +3,31 @@ Copyscan-AllInOne - CLI entry point.
 
 Loads and validates config.yaml, applies CLI overrides, resolves
 project-relative paths, checks prerequisites (ImageMagick, 7-Zip), then
-runs the 9-step workflow defined in workflow.py.
+runs the workflow defined in workflow.py (Step 0 to Step 9).
+
+All user interaction goes through a WorkflowUI (see ui.py); the CLI uses
+ConsoleUI, which behaves like the historical console output.
+
+With --serve the workflow is not run in this console: the web dashboard
+(dashboard.py) is started instead and the workflow is launched, followed and
+answered from a browser, possibly on another computer.
 """
 
 import argparse
+import copy
 import yaml
 import sys
 import time
 from pathlib import Path
 
-from utils import setup_environment, check_prerequisites, console, resolve_project_path
+from utils import setup_environment, console, resolve_project_path
+from prerequisites import check_prerequisites
+from ui import ConsoleUI, WorkflowAborted, WorkflowCancelled
 import workflow
 
-# Valid step tokens accepted by --skip-step (includes sub-step 5.1)
-VALID_STEP_TOKENS = ["1", "2", "3", "4", "5", "5.1", "6", "7", "8", "9"]
+# Valid step tokens accepted by --skip-step and by config.yaml's local_steps
+# (includes sub-step 5.1 and Step 0, which only applies in local mode).
+VALID_STEP_TOKENS = ["0", "1", "2", "3", "4", "5", "5.1", "6", "7", "8", "9"]
 
 # Resolved next to this script (not the launch cwd), same convention as
 # hash_maintenance.py.
@@ -72,8 +83,9 @@ def load_config(config_path="config.yaml"):
 
 
 def validate_config(config, config_path):
-    """Checks that config is a mapping and that every required key is
-    present with the expected type. Exits the process on failure."""
+    """Checks that config is a mapping, that every required key is present
+    with the expected type, and that the optional local_steps list (when
+    present) only holds valid step tokens. Exits the process on failure."""
     if not isinstance(config, dict):
         console.print(f"[bold red]Invalid config: {config_path} does not contain a valid YAML mapping.[/bold red]")
         sys.exit(1)
@@ -95,10 +107,31 @@ def validate_config(config, config_path):
         console.print(f"[bold red]Invalid type for key(s) in {config_path}: {', '.join(wrong_type)}[/bold red]")
         sys.exit(1)
 
+    validate_local_steps(config, config_path)
+
+
+def validate_local_steps(config, config_path):
+    """Optional `local_steps` key: when present it must be a list of valid
+    step tokens. YAML turns an unquoted 5.1 into a number, which is fine
+    here since every token is compared as a string."""
+    local_steps = config.get('local_steps')
+    if local_steps is None:
+        return
+
+    if not isinstance(local_steps, list) or any(isinstance(t, bool) for t in local_steps):
+        console.print(f"[bold red]Invalid 'local_steps' in {config_path}: expected a list of step numbers.[/bold red]")
+        sys.exit(1)
+
+    invalid = [str(t) for t in local_steps if str(t) not in VALID_STEP_TOKENS]
+    if invalid:
+        console.print(f"[bold red]Invalid 'local_steps' value(s) in {config_path}: {', '.join(invalid)}[/bold red]")
+        console.print(f"[yellow]Valid values are: {', '.join(VALID_STEP_TOKENS)}[/yellow]")
+        sys.exit(1)
+
 
 def build_arg_parser():
     """Builds the CLI argument parser (--config, --root-dir, --dest-dir,
-    --log-path, --local, --skip-step)."""
+    --log-path, --local, --skip-step, --serve and its companions)."""
     parser = argparse.ArgumentParser(description="Image Processing Workflow CLI")
     parser.add_argument(
         "--config", type=str, default=str(DEFAULT_CONFIG_PATH),
@@ -111,31 +144,93 @@ def build_arg_parser():
         "--local",
         action="store_true",
         help="Leaf folders sit directly under root_dir instead of the standard "
-             "root_dir/Parent1/Parent2/Leaf structure."
+             "root_dir/Parent1/Parent2/Leaf structure. If config.yaml defines "
+             "'local_steps', only those steps run (instead of steps_active)."
     )
     parser.add_argument(
         "--skip-step",
         type=str,
         nargs='+',
-        help="Steps to skip, e.g. '2 5.1 6' (valid values: 1, 2, 3, 4, 5, 5.1, 6, 7, 8, 9)",
+        help="Steps to skip, e.g. '2 5.1 6' (valid values: 0, 1, 2, 3, 4, 5, 5.1, 6, 7, 8, 9)",
         default=[]
+    )
+    parser.add_argument(
+        "--serve", "--server", dest="serve", action="store_true",
+        help="Start the web dashboard instead of running the workflow in this console. "
+             "--root-dir, --dest-dir, --local and --skip-step then set the defaults of its form."
+    )
+    parser.add_argument("--port", type=int, help="With --serve: preferred port (default: web_port; next free one if busy)")
+    parser.add_argument("--no-browser", action="store_true", help="With --serve: don't open a browser tab on this machine")
+    parser.add_argument(
+        "--network", action="store_true",
+        help="With --serve: reachable from other computers (binds 0.0.0.0, needs web_ui_pin), "
+             "overriding web_ui_network_access"
     )
     return parser
 
 
+def step_key_for(token):
+    """'5.1' -> 'step_5_1', '2' -> 'step_2' (the keys of steps_active)."""
+    return f"step_{token.replace('.', '_')}"
+
+
+def apply_local_profile(config):
+    """Replaces steps_active with the local-mode profile when config.yaml
+    defines `local_steps`: listed steps are enabled, every other step is
+    disabled. Without `local_steps`, steps_active is left untouched (the
+    historical behaviour of --local)."""
+    local_steps = config.get('local_steps')
+    if local_steps is None:
+        return config
+
+    enabled = {str(token) for token in local_steps}
+    config['steps_active'] = {
+        step_key_for(token): token in enabled for token in VALID_STEP_TOKENS
+    }
+    return config
+
+
 def apply_cli_args(config, args):
     """Overlays CLI arguments onto the loaded config (root/dest/log path
-    overrides, --local flag, --skip-step disabling)."""
+    overrides, --local flag and its step profile, --skip-step disabling)."""
     if args.root_dir: config['root_dir'] = args.root_dir
     if args.dest_dir: config['dest_dir'] = args.dest_dir
     if args.log_path: config['log_path'] = args.log_path
-    if args.local: config['local_mode'] = True
+    if args.local:
+        config['local_mode'] = True
+        config = apply_local_profile(config)
 
     for step in args.skip_step:
         # step_5_1 may be absent from steps_active if undefined in
         # config.yaml: added here so --skip-step 5.1 is always honored.
-        step_key = f"step_{step.replace('.', '_')}"
-        config['steps_active'][step_key] = False
+        config['steps_active'][step_key_for(step)] = False
+
+    return config
+
+
+def apply_run_options(config, root_dir=None, dest_dir=None, local=False, steps=None):
+    """Applies the options of a run launched from a graphical front-end.
+
+    Same effect as the CLI flags, except that `steps` (the exact list of
+    step tokens to run, as ticked in the front-end) overrides everything.
+    With local=True and no `steps`, the config.yaml local profile applies,
+    exactly like --local. Raises ValueError on an unknown step token.
+    """
+    if root_dir: config['root_dir'] = root_dir
+    if dest_dir: config['dest_dir'] = dest_dir
+    if local:
+        config['local_mode'] = True
+
+    if steps is not None:
+        tokens = [str(token) for token in steps]
+        invalid = [token for token in tokens if token not in VALID_STEP_TOKENS]
+        if invalid:
+            raise ValueError(f"Invalid step(s): {', '.join(invalid)}")
+        config['steps_active'] = {
+            step_key_for(token): token in tokens for token in VALID_STEP_TOKENS
+        }
+    elif local:
+        apply_local_profile(config)
 
     return config
 
@@ -160,6 +255,7 @@ def resolve_project_paths(config):
 # truth for both step order and dispatch -- execute_workflow() iterates
 # its keys directly instead of keeping a separate ordered list in sync.
 STEPS_MAP = {
+    'step_0': workflow.step_0_extract,
     'step_1': workflow.step_1_integrity,
     'step_2': workflow.step_2_web_ui,
     'step_3': workflow.step_3_regex_clean,
@@ -173,12 +269,16 @@ STEPS_MAP = {
 }
 
 
-def execute_workflow(config):
+def execute_workflow(config, ui):
     """Runs every step in STEPS_MAP in order, skipping disabled ones and
-    pausing between steps (except after Step 2, the Web UI)."""
-    console.print("[bold magenta]=== Starting Image Processing Workflow ===[/bold magenta]")
+    pausing between steps (except after Step 2, the Web UI).
+
+    Raises WorkflowAborted when a step asks to quit."""
+    ui.title("=== Starting Image Processing Workflow ===")
 
     for step_key, step_func in STEPS_MAP.items():
+        ui.check_cancelled()
+
         # step_5_1 defaults to step_5's activation status when not
         # explicitly set in config.yaml.
         is_active = config['steps_active'].get(
@@ -187,24 +287,63 @@ def execute_workflow(config):
         )
 
         if not is_active:
-            console.print(f"[yellow]Skipping {step_key.replace('_', ' ').title()} (Disabled)[/yellow]")
+            ui.warning(f"Skipping {step_key.replace('_', ' ').title()} (Disabled)")
+            ui.step_status(step_key, "skipped")
             continue
 
-        status = step_func(config)
+        ui.step_status(step_key, "running")
+        try:
+            status = step_func(config, ui)
+        except WorkflowCancelled:
+            ui.step_status(step_key, "cancelled")
+            raise
+        except BaseException:
+            ui.step_status(step_key, "error")
+            raise
 
         if status == "quit":
-            console.print("[bold red]Workflow aborted by user.[/bold red]")
-            sys.exit(0)
+            ui.step_status(step_key, "error")
+            raise WorkflowAborted("Workflow aborted by user.", exit_code=0)
+        ui.step_status(step_key, "done")
 
         if step_key != 'step_2':
             sleep_t = config['sleep_time']
-            console.print(f"[dim]Pausing for {sleep_t} seconds...[/dim]")
+            ui.dim(f"Pausing for {sleep_t} seconds...")
             time.sleep(sleep_t)
 
 
-if __name__ == "__main__":
+def run_workflow(config, ui):
+    """Checks the prerequisites, then runs every enabled step. Shared by
+    the CLI (main) and by graphical runs (make_runner). Raises
+    WorkflowAborted when the run is stopped."""
+    check_prerequisites(config, ui)
+    execute_workflow(config, ui)
+
+
+def make_runner(base_config):
+    """Returns the callable a RunController uses to execute one run.
+
+    Every run works on its own deep copy of base_config, so a run's
+    changes (options, a skipped Step 1, the zipfile fallback...) never leak
+    into the next one. Note that setup_environment() (logging, Windows
+    console encoding) is deliberately NOT called here: do it once when the
+    server starts.
+    """
+    def runner(ui, options):
+        config = copy.deepcopy(base_config)
+        apply_run_options(config, **options)
+        resolve_project_paths(config)
+        run_workflow(config, ui)
+
+    return runner
+
+
+def main():
     parser = build_arg_parser()
     args = parser.parse_args()
+
+    if not args.serve and (args.port or args.no_browser or args.network):
+        parser.error("--port, --no-browser and --network can only be used with --serve.")
 
     invalid = [s for s in args.skip_step if s not in VALID_STEP_TOKENS]
     if invalid:
@@ -216,11 +355,26 @@ if __name__ == "__main__":
     config = apply_cli_args(config, args)
     config = resolve_project_paths(config)
 
-    setup_environment(config['log_path'], config['log_enabled'])
-    check_prerequisites(config)
-    execute_workflow(config)
+    if args.serve:
+        # Imported here only: Flask and the dashboard are not needed by the console workflow.
+        import dashboard
+        dashboard.run_server(config, port=args.port, open_browser=not args.no_browser,
+                             network=args.network)
+        return
 
-    console.print("\n[bold magenta]===================================================[/bold magenta]")
-    console.print("[bold green]✓ The workflow has been completed successfully![/bold green]")
-    console.print("[dim]Press ENTER to close this window...[/dim]")
-    input()
+    ui = ConsoleUI()
+    try:
+        setup_environment(config['log_path'], config['log_enabled'])
+        run_workflow(config, ui)
+    except WorkflowAborted as aborted:
+        if aborted.message:
+            ui.error(aborted.message)
+        sys.exit(aborted.exit_code)
+
+    ui.title("\n===================================================")
+    ui.success("✓ The workflow has been completed successfully!")
+    ui.acknowledge("Press ENTER to close this window...")
+
+
+if __name__ == "__main__":
+    main()

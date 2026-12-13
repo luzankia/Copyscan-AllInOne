@@ -1,8 +1,10 @@
 """
-Copyscan-AllInOne - main workflow steps (Step 1 through Step 9).
+Copyscan-AllInOne - main workflow steps (Step 0 through Step 9).
 
-Each step function takes the resolved config dict and returns "next",
-"rescan", or "quit" to tell main.py's execute_workflow() how to proceed.
+Each step function takes the resolved config dict and a WorkflowUI, and
+returns "next" or "quit" to tell main.py's execute_workflow() how to
+proceed. Steps never print or prompt directly: everything user-facing goes
+through the WorkflowUI (see ui.py).
 """
 
 import subprocess
@@ -12,56 +14,46 @@ import csv
 import os
 import logging
 import shutil
+import socket
 import webbrowser
 import zipfile
 from pathlib import Path
-from rich.progress import Progress
-from rich.prompt import Prompt
 from concurrent.futures import ThreadPoolExecutor
 from utils import (
-    console, get_leaf_dirs, get_parent2_dirs, merge_directories, resolve_conflict,
+    get_leaf_dirs, get_parent2_dirs, merge_directories, resolve_conflict,
     find_free_port, resolve_keyboard_shortcuts, resolve_web_ui_host, get_local_ip,
     resolve_web_ui_pin, purge_trash, resolve_preload_settings,
     resolve_banner_dedup_threshold
 )
 from web_ui import start_web_ui
 
-def _report_step_errors(step_name, errors):
-    """Prints a step's error list on the console and mirrors it in the log."""
-    console.print(f"[bold red]✗ Errors occurred during {step_name}:[/bold red]")
+
+def _report_step_errors(step_name, errors, ui, groups=None):
+    """Shows a step's error list through the UI and mirrors it in the log.
+
+    Also publishes it as a persistent list (ui.report_issues), optionally
+    `groups` = [(heading, lines), ...] to organise it, so that a graphical
+    front-end can keep it readable while the user chooses what to do."""
+    ui.error(f"✗ Errors occurred during {step_name}:")
     for err in errors:
         logging.warning(f"[{step_name}] {err}")
-        console.print(f"[red]  - {err}[/red]")
+        ui.detail(f"  - {err}")
+    ui.report_issues(step_name, groups if groups is not None else [("", list(errors))])
 
 
-def _ask_action(step_name, options):
-    """Displays a numbered menu and returns the action of the chosen entry.
-
-    options is an ordered list of (label, action) pairs; entries are numbered
-    from 1 in the order given, one per line. Shared by every step so that all
-    "Action required" prompts look and behave the same way.
-    """
-    console.print(f"[bold yellow]Action required for {step_name}:[/bold yellow]")
-    for number, (label, _) in enumerate(options, start=1):
-        console.print(f"  [{number}] {label}")
-
-    choices = [str(number) for number in range(1, len(options) + 1)]
-    choice = Prompt.ask("Your choice", choices=choices)
-    return options[int(choice) - 1][1]
-
-
-def handle_step_error(errors, step_name) -> str:
-    """Standardized error handler for steps 3 to 9.
+def handle_step_error(errors, step_name, ui) -> str:
+    """Standardized error handler for steps 0 and 3 to 9.
 
     Returns "next" when there is nothing to report, otherwise asks the user
     whether to continue or quit.
     """
     if not errors:
-        console.print(f"[bold green]✓ {step_name} completed successfully.[/bold green]")
+        ui.report_issues(step_name, [])
+        ui.success(f"✓ {step_name} completed successfully.")
         return "next"
 
-    _report_step_errors(step_name, errors)
-    return _ask_action(step_name, [
+    _report_step_errors(step_name, errors, ui)
+    return ui.ask_action(step_name, [
         ("Next step", "next"),
         ("Quit", "quit"),
     ])
@@ -83,7 +75,130 @@ def _archive_stats(archive_path):
         entries = [i for i in zf.infolist() if not i.is_dir()]
     return len(entries), sum(i.file_size for i in entries)
 
-def _prompt_integrity_action(errors_by_leaf):
+
+def _has_single_root_folder(zip_ref):
+    """Checks whether the archive's content sits under one single root folder."""
+    namelist = zip_ref.namelist()
+    root_items = set(path.split('/')[0] for path in namelist if path.strip('/'))
+
+    if len(root_items) == 1:
+        root_item = next(iter(root_items))
+        for path in namelist:
+            if '/' in path and path.startswith(root_item + '/'):
+                return True
+
+    return False
+
+
+def _extract_cbz(cbz_path, root_dir):
+    """Extracts one .cbz archive into root_dir: directly there when the
+    archive's content already sits under a single root folder (that folder
+    becomes the chapter folder), otherwise into a folder named after the
+    archive."""
+    with zipfile.ZipFile(cbz_path, 'r') as zip_ref:
+        if _has_single_root_folder(zip_ref):
+            zip_ref.extractall(path=root_dir)
+        else:
+            extract_path = root_dir / cbz_path.stem
+            extract_path.mkdir(exist_ok=True)
+            zip_ref.extractall(path=extract_path)
+
+
+def _list_cbz(root_dir):
+    """The .cbz archives sitting directly in root_dir, sorted by name."""
+    return sorted(
+        p for p in root_dir.iterdir() if p.is_file() and p.suffix.lower() == '.cbz'
+    )
+
+
+def step_0_extract(config, ui):
+    """Step 0 (local mode only): extracts the .cbz archives sitting directly
+    in root_dir, then removes them.
+
+    All-or-nothing: no archive is removed unless every extraction succeeded.
+    On failure the user can retry the failed archives or quit (continuing
+    on half-extracted folders is deliberately not offered). When there is
+    no archive at all, the step only reports what it found and moves on.
+    Replaces the extraction part of the former local.py.
+    """
+    step_name = "Step 0 (Archive Extraction)"
+
+    if not config.get('local_mode', False):
+        ui.info("Step 0: Skipped (archive extraction only applies with --local).")
+        return "next"
+
+    root_dir = Path(config['root_dir'])
+    if not root_dir.is_dir():
+        return handle_step_error([f"root_dir not found: {root_dir}"], step_name, ui)
+
+    cbz_files = _list_cbz(root_dir)
+
+    if not cbz_files:
+        exts = {str(ext).lower() for ext in config['supported_extensions']}
+        image_dirs = [
+            leaf for leaf in get_leaf_dirs(root_dir, local_mode=True)
+            if any(f.is_file() and f.suffix.lower() in exts for f in leaf.rglob('*'))
+        ]
+        if image_dirs:
+            ui.info(
+                f"Step 0: no .cbz archive found, but {len(image_dirs)} subfolder(s) "
+                f"with images were detected. Nothing to extract."
+            )
+        else:
+            ui.warning("Step 0: no .cbz archive and no subfolder containing images was found.")
+        return "next"
+
+    ui.step(f"Step 0: found {len(cbz_files)} .cbz archive(s).")
+
+    extracted = []
+    pending = cbz_files
+    while True:
+        errors = []
+        with ui.progress("Step 0: Extracting .cbz archives...", total=len(pending)) as bar:
+            for cbz_path in pending:
+                try:
+                    _extract_cbz(cbz_path, root_dir)
+                    extracted.append(cbz_path)
+                    logging.info(f"Extracted archive: {cbz_path}")
+                except Exception as e:
+                    errors.append(f"Extraction failed for {cbz_path.name}: {e}")
+                    logging.error(f"Extraction failed for {cbz_path}: {e}")
+                bar.advance()
+
+        if not errors:
+            break
+
+        _report_step_errors(step_name, errors, ui)
+        ui.warning("For safety, no archive was removed.")
+        action = ui.ask_action(step_name, [
+            ("Retry the failed archive(s)", "retry"),
+            ("Quit", "quit"),
+        ])
+        if action == "quit":
+            return "quit"
+
+        # Rescan instead of reusing the old list: meanwhile the user may
+        # have replaced, repaired or removed the failing archive(s).
+        pending = [p for p in _list_cbz(root_dir) if p not in extracted]
+        if not pending:
+            break
+
+    ui.success("Extraction completed successfully. Cleaning up archives...")
+    cleanup_errors = []
+    for cbz_path in extracted:
+        try:
+            cbz_path.unlink()
+            logging.info(f"Removed extracted archive: {cbz_path}")
+        except FileNotFoundError:
+            pass  # already gone, nothing to clean up
+        except Exception as e:
+            cleanup_errors.append(f"Could not remove {cbz_path.name}: {e}")
+            logging.error(f"Could not remove {cbz_path}: {e}")
+
+    return handle_step_error(cleanup_errors, step_name, ui)
+
+
+def _prompt_integrity_action(errors_by_leaf, ui):
     """Reports Step 1's results and asks what to do next.
 
     errors_by_leaf maps each Leaf folder that contains corrupted files to its
@@ -95,11 +210,17 @@ def _prompt_integrity_action(errors_by_leaf):
     all_errors = [err for errors in errors_by_leaf.values() for err in errors]
 
     if not all_errors:
-        console.print(f"[bold green]✓ {step_name} completed successfully.[/bold green]")
+        ui.report_issues(step_name, [])
+        ui.success(f"✓ {step_name} completed successfully.")
         return "next"
 
-    _report_step_errors(step_name, all_errors)
-    return _ask_action(step_name, [
+    # One group per chapter folder, file names relative to it.
+    groups = [
+        (str(leaf), [err.replace(f"{leaf}{os.sep}", "") for err in leaf_errors])
+        for leaf, leaf_errors in errors_by_leaf.items()
+    ]
+    _report_step_errors(step_name, all_errors, ui, groups)
+    return ui.ask_action(step_name, [
         ("Next step", "next"),
         (f"Rescan only the {len(errors_by_leaf)} folder(s) with corrupted files", "rescan_corrupted"),
         ("Rescan everything", "rescan_all"),
@@ -107,7 +228,7 @@ def _prompt_integrity_action(errors_by_leaf):
     ])
 
 
-def step_1_integrity(config):
+def step_1_integrity(config, ui):
     """Step 1: checks image integrity via ImageMagick, one worker thread per chapter folder.
 
     When corrupted files are found, the user can continue, rescan only the
@@ -138,9 +259,9 @@ def step_1_integrity(config):
         total_files = sum(len(files) for files in leaf_files.values())
         if total_files == 0:
             if scope is None:
-                console.print("[blue]Step 1: No image files found to check.[/blue]")
+                ui.info("Step 1: No image files found to check.")
             else:
-                console.print("[blue]Step 1: No image files left in the folders to rescan.[/blue]")
+                ui.info("Step 1: No image files left in the folders to rescan.")
             return "next"
 
         def check_single_file(file_path):
@@ -164,11 +285,10 @@ def step_1_integrity(config):
         # Leaf folder -> its error messages (only folders with at least one error).
         errors_by_leaf = {}
 
-        with Progress(console=console) as progress:
-            task = progress.add_task(
-                "[cyan]Step 1: Checking image integrity (one thread per chapter)...",
-                total=total_files
-            )
+        with ui.progress(
+            "Step 1: Checking image integrity (one thread per chapter)...",
+            total=total_files
+        ) as bar:
 
             def check_chapter(files):
                 """Runs in a single worker thread: checks every image of one
@@ -179,7 +299,7 @@ def step_1_integrity(config):
                     result = check_single_file(f)
                     if result:
                         chapter_errors.append(result)
-                    progress.advance(task)
+                    bar.advance()
                 return chapter_errors
 
             with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
@@ -187,12 +307,19 @@ def step_1_integrity(config):
                     leaf: executor.submit(check_chapter, files)
                     for leaf, files in leaf_files.items()
                 }
-                for leaf, future in futures.items():
-                    chapter_errors = future.result()
-                    if chapter_errors:
-                        errors_by_leaf[leaf] = chapter_errors
+                try:
+                    for leaf, future in futures.items():
+                        chapter_errors = future.result()
+                        if chapter_errors:
+                            errors_by_leaf[leaf] = chapter_errors
+                except BaseException:
+                    # Cancellation (or Ctrl+C): don't start the chapters
+                    # still waiting in the queue.
+                    for pending in futures.values():
+                        pending.cancel()
+                    raise
 
-        action = _prompt_integrity_action(errors_by_leaf)
+        action = _prompt_integrity_action(errors_by_leaf, ui)
 
         if action == "rescan_corrupted":
             scope = set(errors_by_leaf)
@@ -204,14 +331,41 @@ def step_1_integrity(config):
         # "next" or "quit": main.py's execute_workflow() handles both.
         return action
 
-def step_2_web_ui(config):
+def _pick_loopback_port(avoid):
+    """A free port on 127.0.0.1 chosen by the OS (high range), never one of `avoid`.
+
+    The embedded review server must never share a port with the dashboard: on
+    Windows a server bound to 127.0.0.1:P takes over the connections that
+    arrive on 127.0.0.1:P even when another one listens on 0.0.0.0:P, so the
+    page opened on that address would suddenly be answered by the review
+    server alone (its own pages, 404 for everything else)."""
+    avoid = {port for port in avoid if port}
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        if port not in avoid:
+            return port
+    raise RuntimeError("Could not find a free local port for the review server.")
+
+
+def step_2_web_ui(config, ui):
     """Step 2: launches the Flask Web UI for manual review/editing, and blocks until validated."""
     root_dir = Path(config['root_dir'])
+    # A front-end that serves the review pages itself (the dashboard) gets
+    # the internal server on loopback only, without PIN of its own, and no
+    # browser is opened on this machine: the front-end proxies it to whoever
+    # is using the dashboard, wherever that is.
+    embedded = ui.embedded_review
     # Host must be resolved BEFORE testing port availability.
-    host = resolve_web_ui_host(config)
-    port = find_free_port(config['web_port'], host=host)
-    if port != config['web_port']:
-        console.print(f"[yellow]Port {config['web_port']} is busy, using {port} instead.[/yellow]")
+    host = '127.0.0.1' if embedded else resolve_web_ui_host(config)
+    if embedded:
+        # Never web_port nor the dashboard's own port (see _pick_loopback_port).
+        port = _pick_loopback_port({config['web_port'], config.get('dashboard_port')})
+    else:
+        port = find_free_port(config['web_port'], host=host)
+        if port != config['web_port']:
+            ui.warning(f"Port {config['web_port']} is busy, using {port} instead.")
     exts = set(config['supported_extensions'])
     local_mode = config.get('local_mode', False)
 
@@ -226,15 +380,15 @@ def step_2_web_ui(config):
             first_images.append(files[0])
 
     if not first_images:
-        console.print("[blue]Step 2: No images found for Web UI.[/blue]")
+        ui.info("Step 2: No images found for Web UI.")
         return "next"
 
     trash_dir = Path(config['trash_dir'])
     purged_count = purge_trash(trash_dir)
     if purged_count:
-        console.print(f"[yellow]Trash purged before Step 2: {purged_count} file(s) from the previous session permanently removed.[/yellow]")
+        ui.warning(f"Trash purged before Step 2: {purged_count} file(s) from the previous session permanently removed.")
 
-    console.print(f"[cyan]Step 2: Starting Web Server[/cyan]")
+    ui.step("Step 2: Starting Web Server")
 
     mask_popups = config.get('mask_security_popups', False)
     credit_hashes_path = Path(config['credit_hashes_path'])
@@ -243,7 +397,7 @@ def step_2_web_ui(config):
     credit_banner_threshold = config['credit_banner_threshold']
     shortcuts = resolve_keyboard_shortcuts(config)
     mobile_mini_mode = bool(config.get('mobile_mini_mode', False))
-    web_pin = resolve_web_ui_pin(config)
+    web_pin = None if embedded else resolve_web_ui_pin(config)
     preload_chapters_ahead, preload_workers = resolve_preload_settings(config)
     credit_banner_dedup_threshold = resolve_banner_dedup_threshold(config)
     server_thread, completion_event = start_web_ui(
@@ -255,21 +409,31 @@ def step_2_web_ui(config):
         credit_banner_dedup_threshold=credit_banner_dedup_threshold
     )
     
-    url = f"http://127.0.0.1:{port}"
-    webbrowser.open(url)
-    console.print(f"[bold green]Web UI ready. Open {url} if your browser didn't launch.[/bold green]")
-    if host == '0.0.0.0':
-        console.print(f"[bold green]Also reachable on your network at: http://{get_local_ip()}:{port}[/bold green]")
-        console.print("[yellow]Waiting for validation from Web UI...[/yellow]")
+    if embedded:
+        ui.step(f"Step 2: the review is open in the dashboard (internal port {port}).")
+        ui.review_started(port, server_thread.server.app)
+    else:
+        url = f"http://127.0.0.1:{port}"
+        webbrowser.open(url)
+        ui.success(f"Web UI ready. Open {url} if your browser didn't launch.")
+        if host == '0.0.0.0':
+            ui.success(f"Also reachable on your network at: http://{get_local_ip()}:{port}")
+            ui.warning("Waiting for validation from Web UI...")
+
+    try:
+        # Wake up regularly so that a cancellation also ends this wait.
+        while not completion_event.wait(0.25):
+            ui.check_cancelled()
+    finally:
+        if embedded:
+            ui.review_finished()
+        server_thread.shutdown()
+        server_thread.join()
     
-    completion_event.wait()
-    server_thread.shutdown()
-    server_thread.join()
-    
-    console.print("[bold green]✓ Web UI manual sort completed.[/bold green]")
+    ui.success("✓ Web UI manual sort completed.")
     return "next"
 
-def step_3_regex_clean(config):
+def step_3_regex_clean(config, ui):
     """Step 3: deletes files matching any pattern in delete_regex."""
     root_dir = Path(config['root_dir'])
     patterns = [re.compile(p) for p in config['delete_regex']]
@@ -280,8 +444,7 @@ def step_3_regex_clean(config):
     for leaf in get_leaf_dirs(root_dir, local_mode):
         files.extend([f for f in leaf.iterdir() if f.is_file()])
         
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 3: Regex file cleanup...", total=len(files))
+    with ui.progress("Step 3: Regex file cleanup...", total=len(files)) as bar:
         for f in files:
             for pattern in patterns:
                 if pattern.match(f.name):
@@ -292,11 +455,11 @@ def step_3_regex_clean(config):
                         errors.append(str(f))
                         logging.error(f"Regex delete failed {f}: {e}")
                     break
-            progress.advance(task)
+            bar.advance()
             
-    return handle_step_error(errors, "Step 3 (Regex Cleanup)")
+    return handle_step_error(errors, "Step 3 (Regex Cleanup)", ui)
 
-def step_4_delete_empty(config):
+def step_4_delete_empty(config, ui):
     """Step 4: recursively removes empty directories under root_dir."""
     root_dir = str(Path(config['root_dir']).resolve())
     errors = []
@@ -306,8 +469,7 @@ def step_4_delete_empty(config):
         if d != root_dir
     ]
 
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 4: Deleting empty folders...", total=len(dirs_to_check))
+    with ui.progress("Step 4: Deleting empty folders...", total=len(dirs_to_check)) as bar:
         for dirpath in dirs_to_check:
             try:
                 if not os.listdir(dirpath):
@@ -315,11 +477,11 @@ def step_4_delete_empty(config):
             except Exception as e:
                 errors.append(dirpath)
                 logging.error(f"Could not remove empty dir {dirpath}: {e}")
-            progress.advance(task)
+            bar.advance()
 
-    return handle_step_error(errors, "Step 4 (Empty Folder Deletion)")
+    return handle_step_error(errors, "Step 4 (Empty Folder Deletion)", ui)
 
-def step_5_rename_leaf(config):
+def step_5_rename_leaf(config, ui):
     """Step 5: renames Leaf folders using the first matching rule in rename_regex."""
     root_dir = Path(config['root_dir'])
     rename_rules = config['rename_regex']
@@ -328,8 +490,7 @@ def step_5_rename_leaf(config):
     
     leafs = list(get_leaf_dirs(root_dir, local_mode))
     
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 5: Renaming Leaf folders...", total=len(leafs))
+    with ui.progress("Step 5: Renaming Leaf folders...", total=len(leafs)) as bar:
         for leaf in leafs:
             matched = False
             for rule in rename_rules:
@@ -349,12 +510,12 @@ def step_5_rename_leaf(config):
                     matched = True
                     break
             if not matched:
-                console.print(f"[blue]Info: No regex match for Leaf -> {leaf.parent.name}/{leaf.name}[/blue]")
-            progress.advance(task)
+                ui.info(f"Info: No regex match for Leaf -> {leaf.parent.name}/{leaf.name}")
+            bar.advance()
             
-    return handle_step_error(errors, "Step 5 (Rename Leaf)")
+    return handle_step_error(errors, "Step 5 (Rename Leaf)", ui)
 
-def step_5_1_clean_hash_suffix(config):
+def step_5_1_clean_hash_suffix(config, ui):
     """Step 5.1: strips trailing hash suffixes (e.g. '_a1b2c3d4') from Leaf folder names."""
     root_dir = Path(config['root_dir'])
     local_mode = config.get('local_mode', False)
@@ -363,8 +524,7 @@ def step_5_1_clean_hash_suffix(config):
     pattern = re.compile(r'^(.+)_[A-Za-z0-9]+$')
     leafs = list(get_leaf_dirs(root_dir, local_mode))
     
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 5.1: Cleaning hash suffixes from Leaf folders...", total=len(leafs))
+    with ui.progress("Step 5.1: Cleaning hash suffixes from Leaf folders...", total=len(leafs)) as bar:
         for leaf in leafs:
             match = pattern.match(leaf.name)
             if match:
@@ -381,11 +541,11 @@ def step_5_1_clean_hash_suffix(config):
                     except Exception as e:
                         errors.append(str(leaf))
                         logging.error(f"Hash cleanup failed {leaf} -> {new_path}: {e}")
-            progress.advance(task)
+            bar.advance()
             
-    return handle_step_error(errors, "Step 5.1 (Clean Hash Suffix)")
+    return handle_step_error(errors, "Step 5.1 (Clean Hash Suffix)", ui)
 
-def step_6_renumber_leaf(config):
+def step_6_renumber_leaf(config, ui):
     """Step 6: renumbers purely-numeric filenames in each Leaf folder to close sequence gaps."""
     root_dir = Path(config['root_dir'])
     exts = set(config['supported_extensions'])
@@ -395,8 +555,7 @@ def step_6_renumber_leaf(config):
     leafs = list(get_leaf_dirs(root_dir, local_mode))
     numeric_pattern = re.compile(r'^(\d+)$')
 
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 6: Renumbering Leaf folder files...", total=len(leafs))
+    with ui.progress("Step 6: Renumbering Leaf folder files...", total=len(leafs)) as bar:
         for leaf in leafs:
             # Collect files whose stem is purely numeric (e.g. "002").
             numbered_files = []
@@ -407,7 +566,7 @@ def step_6_renumber_leaf(config):
                         numbered_files.append((int(match.group(1)), f))
 
             if not numbered_files:
-                progress.advance(task)
+                bar.advance()
                 continue
 
             # Sort by numeric value, ties broken by filename, to preserve reading order.
@@ -418,7 +577,7 @@ def step_6_renumber_leaf(config):
 
             if current_sequence == expected_sequence:
                 # Already contiguous starting at 1: nothing to realign.
-                progress.advance(task)
+                bar.advance()
                 continue
 
             # Preserve the widest zero-padding found among the folder's files.
@@ -439,7 +598,7 @@ def step_6_renumber_leaf(config):
                     phase1_failed = True
 
             if phase1_failed:
-                progress.advance(task)
+                bar.advance()
                 continue
 
             # Phase 2: rename temp files to their final gap-free numbering.
@@ -455,11 +614,11 @@ def step_6_renumber_leaf(config):
                     errors.append(f"Renumber (final phase) failed for {temp_path}: {e}")
                     logging.error(f"Renumber final phase failed for {temp_path}: {e}")
 
-            progress.advance(task)
+            bar.advance()
 
-    return handle_step_error(errors, "Step 6 (Renumber Leaf Files)")
+    return handle_step_error(errors, "Step 6 (Renumber Leaf Files)", ui)
 
-def step_7_compress(config):
+def step_7_compress(config, ui):
     """Step 7: compresses each Leaf folder into a .cbz archive, in parallel.
 
     7-Zip exit code 1 (non-fatal warning, typically a file briefly locked by
@@ -573,12 +732,7 @@ def step_7_compress(config):
             return f"Compression error on {leaf}: {e}"
         return None
 
-    with Progress(console=console) as progress:
-        task = progress.add_task(
-            "[cyan]Step 7: Compressing Leaf folders (Parallel)...",
-            total=len(leafs)
-        )
-
+    with ui.progress("Step 7: Compressing Leaf folders (Parallel)...", total=len(leafs)) as bar:
         # Limit concurrent threads to avoid overwhelming disk I/O.
         max_compress_threads = min(4, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_compress_threads) as executor:
@@ -586,15 +740,22 @@ def step_7_compress(config):
                 executor.submit(compress_single_leaf, leaf) for leaf in leafs
             ]
 
-            for future in futures:
-                result = future.result()
-                if result:
-                    errors.append(result)
-                progress.advance(task)
+            try:
+                for future in futures:
+                    result = future.result()
+                    if result:
+                        errors.append(result)
+                    bar.advance()
+            except BaseException:
+                # Cancellation (or Ctrl+C): the folders already being
+                # compressed finish cleanly, the others are never started.
+                for pending in futures:
+                    pending.cancel()
+                raise
 
-    return handle_step_error(errors, "Step 7 (Compression)")
+    return handle_step_error(errors, "Step 7 (Compression)", ui)
 
-def step_8_csv_rename(config):
+def step_8_csv_rename(config, ui):
     """Step 8: batch-renames/merges Parent2 folders based on csv_1_path and csv_2_path mappings."""
     root_dir = Path(config['root_dir'])
     csv_1 = Path(config['csv_1_path'])
@@ -604,7 +765,7 @@ def step_8_csv_rename(config):
     if config.get('local_mode', False):
         # Step 8 relies on the root_dir/Parent1/Parent2 hierarchy, which doesn't
         # exist in local mode (Leaf folders sit directly under root_dir).
-        console.print("[blue]Step 8: Skipped (incompatible with --local, no Parent1/Parent2 hierarchy).[/blue]")
+        ui.info("Step 8: Skipped (incompatible with --local, no Parent1/Parent2 hierarchy).")
         return "next"
 
     # Step 8.1: Rename
@@ -645,9 +806,9 @@ def step_8_csv_rename(config):
                     else:
                         logging.info(f"CSV suffix (row {row_num}): Parent1 folder not found -> {p1_dir}")
 
-    return handle_step_error(errors, "Step 8 (CSV Operations)")
+    return handle_step_error(errors, "Step 8 (CSV Operations)", ui)
 
-def step_9_final_move(config):
+def step_9_final_move(config, ui):
     """Step 9: moves processed folders to dest_dir and cleans up empty source directories."""
     root_dir = Path(config['root_dir'])
     dest_dir = Path(config['dest_dir'])
@@ -662,20 +823,18 @@ def step_9_final_move(config):
     else:
         items_to_move = list(get_parent2_dirs(root_dir))
     
-    with Progress(console=console) as progress:
-        task = progress.add_task("[cyan]Step 9: Moving and final cleanup...", total=len(items_to_move))
-        
+    with ui.progress("Step 9: Moving and final cleanup...", total=len(items_to_move)) as bar:
         # Move Phase
         if local_mode:
             for leaf in items_to_move:
                 target = dest_dir / leaf.name
                 merge_directories(leaf, target, errors)
-                progress.advance(task)
+                bar.advance()
         else:
             for p1, p2 in items_to_move:
                 target_p2 = dest_dir / p2.name
                 merge_directories(p2, target_p2, errors)
-                progress.advance(task)
+                bar.advance()
             
     # Cleanup Phase (Delete empty folders in root)
     for dirpath, dirnames, filenames in os.walk(str(root_dir), topdown=False):
@@ -689,4 +848,4 @@ def step_9_final_move(config):
             logging.warning(f"Cleanup: could not remove {dirpath}: {e}")
             pass  # Silent ignore for cleanup
             
-    return handle_step_error(errors, "Step 9 (Final Move)")
+    return handle_step_error(errors, "Step 9 (Final Move)", ui)
