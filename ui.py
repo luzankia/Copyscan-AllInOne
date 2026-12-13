@@ -15,8 +15,12 @@ from contextlib import contextmanager
 from typing import ContextManager, Iterator, Optional, Sequence, Tuple
 
 from rich.markup import escape
-from rich.progress import Progress, TaskID
+from rich.progress import (
+    BarColumn, Progress, ProgressColumn, TaskID, TaskProgressColumn,
+    TextColumn, TimeRemainingColumn,
+)
 from rich.prompt import Prompt
+from rich.text import Text
 
 from utils import console
 
@@ -147,9 +151,21 @@ class _RichProgressHandle(ProgressHandle):
         self._progress.advance(self._task, amount)
 
 
+class _CountColumn(ProgressColumn):
+    """Renders "(54/202)" like the dashboard's progress label. The current
+    value is right-aligned to the width of the total, so the bar next to it
+    doesn't shift as the digits change."""
+
+    def render(self, task) -> Text:
+        total = int(task.total or 0)
+        width = len(str(total))
+        return Text(f"({int(task.completed):>{width}}/{total})", style="progress.percentage")
+
+
 class ConsoleUI(WorkflowUI):
     """Terminal front-end: same look and behaviour as the original
-    console.print / rich.Progress / Prompt.ask calls."""
+    console.print / rich.Progress / Prompt.ask calls, plus a "(n/total)"
+    counter after the description."""
 
     STYLES = {
         "title": "bold magenta",
@@ -167,7 +183,15 @@ class ConsoleUI(WorkflowUI):
 
     @contextmanager
     def progress(self, description: str, total: int) -> Iterator[ProgressHandle]:
-        with Progress(console=console) as progress:
+        # Rich's default columns, with the counter inserted after the description.
+        columns = (
+            TextColumn("[progress.description]{task.description}"),
+            _CountColumn(),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeRemainingColumn(),
+        )
+        with Progress(*columns, console=console) as progress:
             task = progress.add_task(f"[cyan]{escape(description)}", total=total)
             yield _RichProgressHandle(progress, task)
 
